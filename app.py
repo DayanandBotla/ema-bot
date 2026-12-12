@@ -68,6 +68,8 @@ class BotRuntime:
                     "date_ist": self._session_date_ist,
                     "realized_pnl_rs": self.strategy.realized_pnl_rs,
                     "trade_counter": self.strategy.trade_counter,
+                    "day_losses": self.strategy.day_losses,
+                    "last_loss_candle_idx": self.strategy.last_loss_candle_idx,
                     "halted_reason": self.strategy.halted_reason,
                     "active_contract": self._active_contract,
                     "position": asdict(self.strategy.position) if self.strategy.position else None,
@@ -94,6 +96,8 @@ class BotRuntime:
             self._session_date_ist = today
             self.strategy.realized_pnl_rs = float(data.get("realized_pnl_rs") or 0.0)
             self.strategy.trade_counter = int(data.get("trade_counter") or 0)
+            self.strategy.day_losses = int(data.get("day_losses") or 0)
+            self.strategy.last_loss_candle_idx = data.get("last_loss_candle_idx")
             self.strategy.halted_reason = data.get("halted_reason")
             self._active_contract = data.get("active_contract")
             self.strategy.closed_trades = [
@@ -113,8 +117,7 @@ class BotRuntime:
         if today == self._session_date_ist:
             return
         self._session_date_ist = today
-        self.strategy.realized_pnl_rs = 0.0
-        self.strategy.halted_reason = None
+        self.strategy.reset_daily_state()
         self.strategy.closed_trades = []
         self._save_state()
         self.log_event("INFO", f"Session rolled over to {today}; daily P&L and halt reset.", now_ist)
@@ -386,6 +389,14 @@ class BotRuntime:
             contract = broker.find_atm_option(spot, option_type, now_ist)
             quote = broker.get_quote_snapshot(contract["id"])
             opt_ltp = float(quote["ltp"])
+            spread_pct = quote.get("spread_pct")
+            if self.config.max_spread_pct > 0 and spread_pct is not None and spread_pct > self.config.max_spread_pct:
+                self.log_event(
+                    "WARN",
+                    f"Signal skipped ({contract['symbol']}): bid-ask spread {spread_pct:.2f}% > max {self.config.max_spread_pct:.2f}%.",
+                    now_ist,
+                )
+                return
             lot_size = contract["lot_size"]
             lots = self.strategy.compute_lots(opt_ltp, lot_size)
             qty = lots * lot_size

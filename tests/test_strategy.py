@@ -34,7 +34,10 @@ class TestEMASniperStrategy(unittest.TestCase):
         return candles
 
     def test_quality_bullish_crossover_triggers_ce(self):
-        cfg = BotConfig(min_quality_score=70, min_body_ratio=0.40, min_candle_range_pts=10, max_candle_range_pts=80)
+        cfg = BotConfig(
+            min_quality_score=70, min_body_ratio=0.40, min_candle_range_pts=10, max_candle_range_pts=80,
+            enable_max_candle_atr_filter=False, enable_adx_filter=False,
+        )
         strat = EMASniperStrategy(cfg)
         strat.load_history(self._build_bearish_base())
         last = strat.candles[-1].close
@@ -50,7 +53,10 @@ class TestEMASniperStrategy(unittest.TestCase):
         self.fail("Expected a quality BUY_CE signal during strong bullish crossover.")
 
     def test_quality_bearish_crossover_triggers_pe(self):
-        cfg = BotConfig(min_quality_score=70, min_body_ratio=0.40, min_candle_range_pts=10, max_candle_range_pts=80)
+        cfg = BotConfig(
+            min_quality_score=70, min_body_ratio=0.40, min_candle_range_pts=10, max_candle_range_pts=80,
+            enable_max_candle_atr_filter=False, enable_adx_filter=False,
+        )
         strat = EMASniperStrategy(cfg)
         strat.load_history(self._build_bullish_base())
         last = strat.candles[-1].close
@@ -181,10 +187,11 @@ class TestEMASniperStrategy(unittest.TestCase):
         self.assertGreater(len(strat.candles), 90)
 
     def test_let_chart_run_defaults_ignore_ema22_dip_and_tsl(self):
-        cfg = BotConfig()
-        self.assertFalse(cfg.enable_ema22_trail)
-        self.assertFalse(cfg.enable_profit_jump_tsl)
+        defaults = BotConfig()
+        self.assertFalse(defaults.enable_ema22_trail)
+        self.assertFalse(defaults.enable_profit_jump_tsl)
 
+        cfg = BotConfig(enable_max_candle_atr_filter=False, enable_adx_filter=False)
         strat = EMASniperStrategy(cfg)
         strat.load_history(self._build_bearish_base())
         # Drive a strong bullish crossover so EMA22 > EMA44
@@ -256,8 +263,14 @@ class TestEMASniperStrategy(unittest.TestCase):
         base = [make_candle(i, 26000.0, 26002.0, 25998.0, 26000.0) for i in range(50)]
         base.append(make_candle(50, 26000.0, 26001.0, 25989.0, 25990.0))
         base.append(make_candle(51, 25990.0, 25991.0, 25979.0, 25980.0))
-        strat_on = EMASniperStrategy(BotConfig(min_quality_score=100, require_ema44_slope=True, max_candle_range_pts=80))
-        strat_off = EMASniperStrategy(BotConfig(min_quality_score=100, require_ema44_slope=False, max_candle_range_pts=80))
+        strat_on = EMASniperStrategy(BotConfig(
+            min_quality_score=100, require_ema44_slope=True, max_candle_range_pts=80,
+            enable_max_candle_atr_filter=False, enable_adx_filter=False,
+        ))
+        strat_off = EMASniperStrategy(BotConfig(
+            min_quality_score=100, require_ema44_slope=False, max_candle_range_pts=80,
+            enable_max_candle_atr_filter=False, enable_adx_filter=False,
+        ))
         strat_on.load_history(base)
         strat_off.load_history(base)
         pop = make_candle(52, 25980.0, 26026.0, 25979.0, 26025.0)

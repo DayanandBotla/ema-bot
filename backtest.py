@@ -143,6 +143,7 @@ def run_backtest(
     hold_minutes_list: list[float] = []
     entry_ts_ms: Optional[int] = None
     rejected_signals = 0
+    skipped_signals: Counter = Counter()
     total_charges_rs = 0.0
     total_slippage_rs = 0.0
     peak_equity = 0.0
@@ -163,12 +164,8 @@ def run_backtest(
         charges = compute_round_trip_charges(
             pos.entry_option_price, fill_px, pos.qty, brokerage_per_trade_rs, statutory_tax_rate
         )
-        t = strat.close_position(fill_px, reason, dt_ist)
+        t = strat.close_position(fill_px, reason, dt_ist, extra_cost_rs=charges)
         if t:
-            t.pnl_rs -= charges
-            strat.realized_pnl_rs -= charges
-            if strat.realized_pnl_rs <= -abs(config.max_daily_loss_rs):
-                strat.halted_reason = f"Max daily loss ₹{config.max_daily_loss_rs:,.0f} reached."
             all_trades.append(t)
             hold_minutes_list.append(held_min)
             total_charges_rs += charges
@@ -197,8 +194,7 @@ def run_backtest(
                 )
                 finalize_exit(exit_px, "Session End Close", prev_dt, prev_candle.timestamp_ms)
             current_day = day_str
-            strat.realized_pnl_rs = 0.0
-            strat.halted_reason = None
+            strat.reset_daily_state()
 
         # Simulate intra-bar adverse/favorable option price for Max Loss & optional Profit-Jump TSL
         if strat.position is not None:
@@ -262,8 +258,10 @@ def run_backtest(
         if decision.action == "REJECTED":
             rejected_signals += 1
         elif decision.action in ("BUY_CE", "BUY_PE") and strat.position is None:
-            allowed, _ = strat.can_enter_new_trade(dt_ist)
-            if allowed and decision.direction:
+            allowed, skip_why = strat.can_enter_new_trade(dt_ist)
+            if not allowed:
+                skipped_signals[skip_why.split("(")[0].strip()] += 1
+            elif decision.direction:
                 atm = strat.compute_atm_strike(candle.close)
                 entry_px = base_premium + slippage_pts
                 lots = strat.compute_lots(entry_px, lot_size)
@@ -340,6 +338,7 @@ def run_backtest(
         "max_drawdown_rs": round(max_drawdown, 2),
         "max_losing_streak": max_losing_streak,
         "avg_hold_minutes": round(sum(hold_minutes_list) / len(hold_minutes_list), 1) if hold_minutes_list else 0.0,
+        "skip_breakdown": dict(skipped_signals),
         "exit_breakdown": dict(exit_counts),
     }
 
@@ -353,6 +352,13 @@ def main() -> None:
     parser.add_argument("--max-loss", type=float, default=5000.0)
     parser.add_argument("--min-quality", type=int, default=100)
     parser.add_argument("--no-ema44-slope", action="store_true", help="Disable EMA 44 trend slope filter.")
+    parser.add_argument("--no-atr-filter", action="store_true", help="Disable Anti-FOMO candle/ATR cap filter.")
+    parser.add_argument("--max-atr-mult", type=float, default=1.60, help="Max candle range / ATR(14) multiple.")
+    parser.add_argument("--no-adx-filter", action="store_true", help="Disable ADX(14) trend regime filter.")
+    parser.add_argument("--min-adx", type=float, default=18.0, help="Minimum ADX(14) required to trade.")
+    parser.add_argument("--skip-midday", action="store_true", help="Enable midday 13:00-13:59 chop skip.")
+    parser.add_argument("--cooldown", type=int, default=6, help="Bars cooldown after a losing trade (0=off).")
+    parser.add_argument("--max-losses-day", type=int, default=2, help="Max losing trades per day (0=unlimited).")
     parser.add_argument("--ema22-trail", action="store_true", help="Enable optional 5m EMA 22 close trail exit.")
     parser.add_argument("--profit-jump-tsl", action="store_true", help="Enable optional Profit-Jump TSL.")
     parser.add_argument("--jump-step", type=float, default=1000.0)
@@ -375,6 +381,13 @@ def main() -> None:
         profit_lock_gap_rs=args.lock_gap,
         min_quality_score=args.min_quality,
         require_ema44_slope=not args.no_ema44_slope,
+        enable_max_candle_atr_filter=not args.no_atr_filter,
+        max_candle_atr_mult=args.max_atr_mult,
+        enable_adx_filter=not args.no_adx_filter,
+        min_adx=args.min_adx,
+        enable_midday_skip=args.skip_midday,
+        cooldown_bars_after_loss=args.cooldown,
+        max_losses_per_day=args.max_losses_day,
     )
 
     if args.source == "sahi":

@@ -41,6 +41,18 @@ class BotConfig:
     min_quality_score: int = 100       # 0-100 minimum score to fire entry (100 = all 5 checks pass)
     require_ema44_slope: bool = True   # Gate: EMA 44 must slope in trade direction
     ema44_slope_lookback: int = 3      # Lookback bars for EMA 44 slope check
+    enable_max_candle_atr_filter: bool = True   # Anti-FOMO: reject crossover spikes > mult * ATR
+    max_candle_atr_mult: float = 1.60
+    atr_period: int = 14
+    enable_adx_filter: bool = True              # No-trade chop filter: require ADX >= min_adx
+    min_adx: float = 18.0
+    adx_period: int = 14
+    enable_midday_skip: bool = False            # Optional A/B toggle: skip midday chop window
+    midday_skip_start_ist: str = "13:00"
+    midday_skip_end_ist: str = "13:59"
+    cooldown_bars_after_loss: int = 6           # Post-loss cooldown in 5m bars (0 = disabled)
+    max_losses_per_day: int = 2                 # Daily loss-count cap (0 = unlimited)
+    max_spread_pct: float = 1.5                 # Live SAHI option bid-ask spread cap % (0 = disabled)
 
     # Stop-loss & trailing exits ("Let Chart Move Run" defaults: TSL Off, EMA22 Trail Off)
     sl_buffer_pts: float = 3.0         # Buffer beyond signal candle low/high
@@ -84,6 +96,16 @@ class BotConfig:
             errors.append("Min body ratio must be in (0, 1].")
         if self.min_candle_range_pts <= 0 or self.min_candle_range_pts >= self.max_candle_range_pts:
             errors.append("Min candle range must be > 0 and smaller than max candle range.")
+        if self.atr_period < 2 or self.adx_period < 2:
+            errors.append("ATR and ADX periods must be at least 2.")
+        if self.max_candle_atr_mult <= 0:
+            errors.append("Max candle ATR multiplier must be greater than 0.")
+        if self.min_adx < 0:
+            errors.append("Min ADX cannot be negative.")
+        if self.cooldown_bars_after_loss < 0 or self.max_losses_per_day < 0:
+            errors.append("Cooldown bars and max losses per day cannot be negative.")
+        if self.max_spread_pct < 0:
+            errors.append("Max spread % cannot be negative.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:
             errors.append("Profit jump step must be at least ₹100.")
         if self.enable_profit_jump_tsl and self.profit_lock_gap_rs < 0:
@@ -93,6 +115,8 @@ class BotConfig:
             ("entry_start_ist", self.entry_start_ist),
             ("entry_end_ist", self.entry_end_ist),
             ("square_off_ist", self.square_off_ist),
+            ("midday_skip_start_ist", self.midday_skip_start_ist),
+            ("midday_skip_end_ist", self.midday_skip_end_ist),
         ):
             if not hhmm_re.match(val):
                 errors.append(f"{label} must be HH:MM (24h).")

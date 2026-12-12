@@ -324,6 +324,40 @@
           <span>Require EMA 44 Trend Slope</span>
           <input id="require_ema44_slope" type="checkbox" checked />
         </div>
+        <div class="toggle-row">
+          <span>Anti-FOMO Range/ATR Cap</span>
+          <input id="enable_max_candle_atr_filter" type="checkbox" checked />
+        </div>
+        <div class="toggle-row">
+          <span>Trend Regime ADX Filter</span>
+          <input id="enable_adx_filter" type="checkbox" checked />
+        </div>
+        <div class="toggle-row">
+          <span>Skip Midday Chop (13:00–13:59)</span>
+          <input id="enable_midday_skip" type="checkbox" />
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>Max Range / ATR(14)</label>
+            <input id="max_candle_atr_mult" type="number" min="0.5" max="5" step="0.1" value="1.6" />
+          </div>
+          <div class="field">
+            <label>Min ADX(14)</label>
+            <input id="min_adx" type="number" min="0" max="60" step="1" value="18" />
+          </div>
+          <div class="field">
+            <label>Post-Loss Cooldown (bars)</label>
+            <input id="cooldown_bars_after_loss" type="number" min="0" step="1" value="6" />
+          </div>
+          <div class="field">
+            <label>Max Losses/Day (0 = Off)</label>
+            <input id="max_losses_per_day" type="number" min="0" step="1" value="2" />
+          </div>
+        </div>
+        <div class="field">
+          <label>Max Live Spread % (0 = Off)</label>
+          <input id="max_spread_pct" type="number" min="0" step="0.1" value="1.5" />
+        </div>
       </div>
 
       <div class="card">
@@ -459,6 +493,14 @@
         min_candle_range_pts: Number(document.getElementById("min_candle_range_pts").value),
         max_candle_range_pts: Number(document.getElementById("max_candle_range_pts").value),
         require_ema44_slope: document.getElementById("require_ema44_slope").checked,
+        enable_max_candle_atr_filter: document.getElementById("enable_max_candle_atr_filter").checked,
+        max_candle_atr_mult: Number(document.getElementById("max_candle_atr_mult").value),
+        enable_adx_filter: document.getElementById("enable_adx_filter").checked,
+        min_adx: Number(document.getElementById("min_adx").value),
+        enable_midday_skip: document.getElementById("enable_midday_skip").checked,
+        cooldown_bars_after_loss: Number(document.getElementById("cooldown_bars_after_loss").value),
+        max_losses_per_day: Number(document.getElementById("max_losses_per_day").value),
+        max_spread_pct: Number(document.getElementById("max_spread_pct").value),
         sahi_key_id: document.getElementById("sahi_key_id").value,
         sahi_secret: document.getElementById("sahi_secret").value,
         sahi_totp_secret: document.getElementById("sahi_totp_secret").value,

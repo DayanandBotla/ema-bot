@@ -184,6 +184,61 @@ def compute_ema_series(closes: list[float], period: int) -> list[Optional[float]
     return result
 
 
+def compute_atr_series(candles: list[Candle], period: int = 14) -> list[Optional[float]]:
+    """Wilder's ATR(period) aligned 1:1 with `candles`."""
+    n = len(candles)
+    result: list[Optional[float]] = [None] * n
+    if n <= period or period < 2:
+        return result
+    trs = [candles[0].range_pts]
+    for i in range(1, n):
+        c, p = candles[i], candles[i - 1]
+        trs.append(max(c.range_pts, abs(c.high - p.close), abs(c.low - p.close)))
+    sm_tr = sum(trs[1 : period + 1])
+    result[period] = sm_tr / period
+    for i in range(period + 1, n):
+        sm_tr = sm_tr - (sm_tr / period) + trs[i]
+        result[i] = sm_tr / period
+    return result
+
+
+def compute_adx_series(candles: list[Candle], period: int = 14) -> list[Optional[float]]:
+    """Wilder's ADX(period) aligned 1:1 with `candles`."""
+    n = len(candles)
+    result: list[Optional[float]] = [None] * n
+    if n < period * 2 or period < 2:
+        return result
+    trs = [candles[0].range_pts]
+    plus_dm = [0.0]
+    minus_dm = [0.0]
+    for i in range(1, n):
+        c, p = candles[i], candles[i - 1]
+        trs.append(max(c.range_pts, abs(c.high - p.close), abs(c.low - p.close)))
+        up = c.high - p.high
+        dn = p.low - c.low
+        plus_dm.append(up if (up > dn and up > 0) else 0.0)
+        minus_dm.append(dn if (dn > up and dn > 0) else 0.0)
+    sm_tr = sum(trs[1 : period + 1])
+    sm_pdm = sum(plus_dm[1 : period + 1])
+    sm_mdm = sum(minus_dm[1 : period + 1])
+    dx_list: list[tuple[int, float]] = []
+    for i in range(period + 1, n):
+        sm_tr = sm_tr - (sm_tr / period) + trs[i]
+        sm_pdm = sm_pdm - (sm_pdm / period) + plus_dm[i]
+        sm_mdm = sm_mdm - (sm_mdm / period) + minus_dm[i]
+        pdi = (100.0 * sm_pdm / sm_tr) if sm_tr > 0 else 0.0
+        mdi = (100.0 * sm_mdm / sm_tr) if sm_tr > 0 else 0.0
+        dx = (100.0 * abs(pdi - mdi) / (pdi + mdi)) if (pdi + mdi) > 0 else 0.0
+        dx_list.append((i, dx))
+    if len(dx_list) >= period:
+        adx = sum(x[1] for x in dx_list[:period]) / period
+        result[dx_list[period - 1][0]] = adx
+        for idx_dx, dx in dx_list[period:]:
+            adx = (adx * (period - 1) + dx) / period
+            result[idx_dx] = adx
+    return result
+
+
 class CandleAggregator:
     """Aggregates live spot ticks into exact N-minute OHLC candles aligned to exchange clock."""
 
@@ -241,8 +296,16 @@ class EMASniperStrategy:
         self.closed_trades: list[ClosedTrade] = []
         self.realized_pnl_rs: float = 0.0
         self.trade_counter: int = 0
+        self.day_losses: int = 0
+        self.last_loss_candle_idx: Optional[int] = None
         self.halted_reason: Optional[str] = None
         self.last_decision: Optional[SignalDecision] = None
+
+    def reset_daily_state(self) -> None:
+        self.realized_pnl_rs = 0.0
+        self.day_losses = 0
+        self.last_loss_candle_idx = None
+        self.halted_reason = None
 
     def load_history(self, candles: list[Candle]) -> None:
         by_ts = {c.timestamp_ms: c for c in candles}
@@ -436,8 +499,41 @@ class EMASniperStrategy:
                     )
                 )
 
+        # 7. Anti-FOMO Candle/ATR expansion gate (optional, default True)
+        atr_ok = True
+        if self.config.enable_max_candle_atr_filter:
+            window = self.candles[-max(120, self.config.atr_period * 4) :]
+            atr_val = compute_atr_series(window, self.config.atr_period)[-1]
+            if atr_val is not None and atr_val > 0:
+                ratio = rng / atr_val
+                atr_ok = ratio <= self.config.max_candle_atr_mult
+                checks.append(
+                    QualityCheck(
+                        "Anti-FOMO Range/ATR",
+                        atr_ok,
+                        f"{ratio:.2f}x ATR (max {self.config.max_candle_atr_mult:.2f}x)",
+                        0,
+                    )
+                )
+
+        # 8. Chop / Trend Regime ADX gate (optional, default True)
+        adx_ok = True
+        if self.config.enable_adx_filter:
+            window = self.candles[-max(150, self.config.adx_period * 6) :]
+            adx_val = compute_adx_series(window, self.config.adx_period)[-1]
+            if adx_val is not None:
+                adx_ok = adx_val >= self.config.min_adx
+                checks.append(
+                    QualityCheck(
+                        "Trend Regime ADX",
+                        adx_ok,
+                        f"ADX {adx_val:.1f} (min {self.config.min_adx:.1f})",
+                        0,
+                    )
+                )
+
         score = sum(c.weight for c in checks if c.passed)
-        passed = dir_ok and ema44_ok and score >= self.config.min_quality_score
+        passed = dir_ok and ema44_ok and atr_ok and adx_ok and score >= self.config.min_quality_score
 
         if passed:
             action: Literal["BUY_CE", "BUY_PE", "WAIT", "REJECTED"] = "BUY_CE" if direction == "CE" else "BUY_PE"
@@ -556,7 +652,24 @@ class EMASniperStrategy:
             return False, self.halted_reason
         if self.config.max_trades_per_day > 0 and len(self.closed_trades) >= self.config.max_trades_per_day:
             return False, f"Max trades/day ({self.config.max_trades_per_day}) reached."
+        if self.config.max_losses_per_day > 0 and self.day_losses >= self.config.max_losses_per_day:
+            return False, f"Max losses/day ({self.config.max_losses_per_day}) reached."
+        if self.config.cooldown_bars_after_loss > 0 and self.last_loss_candle_idx is not None:
+            bars_since = (len(self.candles) - 1) - self.last_loss_candle_idx
+            if bars_since <= self.config.cooldown_bars_after_loss:
+                return (
+                    False,
+                    f"Post-loss cooldown ({bars_since}/{self.config.cooldown_bars_after_loss} bars).",
+                )
         hhmm = now_ist.strftime("%H:%M")
+        if (
+            self.config.enable_midday_skip
+            and self.config.midday_skip_start_ist <= hhmm <= self.config.midday_skip_end_ist
+        ):
+            return (
+                False,
+                f"Midday chop window ({self.config.midday_skip_start_ist}–{self.config.midday_skip_end_ist} IST).",
+            )
         if hhmm < self.config.entry_start_ist or hhmm > self.config.entry_end_ist:
             return False, f"Outside entry window ({self.config.entry_start_ist}–{self.config.entry_end_ist} IST)."
         return True, "OK"
@@ -603,12 +716,22 @@ class EMASniperStrategy:
         self.position = pos
         return pos
 
-    def close_position(self, exit_price: float, exit_reason: str, now_ist: datetime) -> Optional[ClosedTrade]:
+    def close_position(
+        self,
+        exit_price: float,
+        exit_reason: str,
+        now_ist: datetime,
+        extra_cost_rs: float = 0.0,
+    ) -> Optional[ClosedTrade]:
         if self.position is None:
             return None
         pos = self.position
-        pnl = (exit_price - pos.entry_option_price) * pos.qty
+        pnl = (exit_price - pos.entry_option_price) * pos.qty - extra_cost_rs
         self.realized_pnl_rs += pnl
+        if pnl <= 0:
+            self.day_losses += 1
+            if self.candles:
+                self.last_loss_candle_idx = len(self.candles) - 1
         trade = ClosedTrade(
             trade_id=pos.trade_id,
             option_type=pos.option_type,

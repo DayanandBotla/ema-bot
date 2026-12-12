@@ -1,0 +1,605 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timezone, timedelta
+from typing import Literal, Optional
+
+from config import BotConfig
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+@dataclass
+class Candle:
+    timestamp_ms: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0.0
+
+    @property
+    def range_pts(self) -> float:
+        return max(0.0, self.high - self.low)
+
+    @property
+    def body_pts(self) -> float:
+        return abs(self.close - self.open)
+
+    @property
+    def body_ratio(self) -> float:
+        r = self.range_pts
+        return (self.body_pts / r) if r > 0 else 0.0
+
+    @property
+    def is_bullish(self) -> bool:
+        return self.close > self.open
+
+    @property
+    def is_bearish(self) -> bool:
+        return self.close < self.open
+
+    def to_dict(self) -> dict:
+        return {
+            "timestamp_ms": self.timestamp_ms,
+            "time_ist": datetime.fromtimestamp(self.timestamp_ms / 1000, tz=IST).strftime("%H:%M"),
+            "open": round(self.open, 2),
+            "high": round(self.high, 2),
+            "low": round(self.low, 2),
+            "close": round(self.close, 2),
+            "volume": self.volume,
+        }
+
+
+@dataclass
+class QualityCheck:
+    name: str
+    passed: bool
+    detail: str
+    weight: int
+
+
+@dataclass
+class SignalDecision:
+    action: Literal["BUY_CE", "BUY_PE", "WAIT", "REJECTED"]
+    direction: Optional[Literal["CE", "PE"]]
+    quality_score: int
+    ema22: Optional[float]
+    ema44: Optional[float]
+    candle: Candle
+    checks: list[QualityCheck] = field(default_factory=list)
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "action": self.action,
+            "direction": self.direction,
+            "quality_score": self.quality_score,
+            "ema22": round(self.ema22, 2) if self.ema22 is not None else None,
+            "ema44": round(self.ema44, 2) if self.ema44 is not None else None,
+            "reason": self.reason,
+            "checks": [
+                {"name": c.name, "passed": c.passed, "detail": c.detail, "weight": c.weight}
+                for c in self.checks
+            ],
+        }
+
+
+@dataclass
+class ActivePosition:
+    trade_id: int
+    option_type: Literal["CE", "PE"]
+    symbol: str
+    instrument_id: int
+    strike: int
+    qty: int
+    lots: int
+    entry_option_price: float
+    current_option_price: float
+    entry_spot: float
+    signal_candle_low: float
+    signal_candle_high: float
+    sl_spot_level: float
+    entry_time_ist: str
+    quality_score: int
+    broker_order_id: Optional[str] = None
+    catastrophe_sl_order_id: Optional[str] = None
+    peak_pnl_rs: float = 0.0
+    locked_profit_rs: Optional[float] = None
+    tsl_active: bool = False
+
+    @property
+    def unrealized_pnl_rs(self) -> float:
+        return (self.current_option_price - self.entry_option_price) * self.qty
+
+    def to_dict(self) -> dict:
+        return {
+            "trade_id": self.trade_id,
+            "option_type": self.option_type,
+            "symbol": self.symbol,
+            "strike": self.strike,
+            "qty": self.qty,
+            "lots": self.lots,
+            "entry_option_price": round(self.entry_option_price, 2),
+            "current_option_price": round(self.current_option_price, 2),
+            "entry_spot": round(self.entry_spot, 2),
+            "sl_spot_level": round(self.sl_spot_level, 2),
+            "entry_time_ist": self.entry_time_ist,
+            "quality_score": self.quality_score,
+            "unrealized_pnl_rs": round(self.unrealized_pnl_rs, 2),
+            "peak_pnl_rs": round(self.peak_pnl_rs, 2),
+            "locked_profit_rs": round(self.locked_profit_rs, 2) if self.locked_profit_rs is not None else None,
+            "tsl_active": self.tsl_active,
+        }
+
+
+@dataclass
+class ClosedTrade:
+    trade_id: int
+    option_type: Literal["CE", "PE"]
+    symbol: str
+    strike: int
+    qty: int
+    lots: int
+    entry_time_ist: str
+    exit_time_ist: str
+    entry_price: float
+    exit_price: float
+    pnl_rs: float
+    exit_reason: str
+    quality_score: int
+
+    def to_dict(self) -> dict:
+        return {
+            "trade_id": self.trade_id,
+            "option_type": self.option_type,
+            "symbol": self.symbol,
+            "strike": self.strike,
+            "qty": self.qty,
+            "lots": self.lots,
+            "entry_time_ist": self.entry_time_ist,
+            "exit_time_ist": self.exit_time_ist,
+            "entry_price": round(self.entry_price, 2),
+            "exit_price": round(self.exit_price, 2),
+            "pnl_rs": round(self.pnl_rs, 2),
+            "exit_reason": self.exit_reason,
+            "quality_score": self.quality_score,
+        }
+
+
+def compute_ema_series(closes: list[float], period: int) -> list[Optional[float]]:
+    """Standard EMA matching Sahi Charts / TradingView (SMA seed, k = 2/(n+1))."""
+    result: list[Optional[float]] = [None] * len(closes)
+    if len(closes) < period:
+        return result
+    sma = sum(closes[:period]) / period
+    result[period - 1] = sma
+    k = 2.0 / (period + 1)
+    prev = sma
+    for i in range(period, len(closes)):
+        ema = (closes[i] - prev) * k + prev
+        result[i] = ema
+        prev = ema
+    return result
+
+
+class CandleAggregator:
+    """Aggregates live spot ticks into exact N-minute OHLC candles aligned to exchange clock."""
+
+    def __init__(self, timeframe_min: int = 5):
+        self.timeframe_ms = timeframe_min * 60 * 1000
+        self.current: Optional[Candle] = None
+
+    def _bucket_start(self, ts_ms: int) -> int:
+        return (ts_ms // self.timeframe_ms) * self.timeframe_ms
+
+    def on_tick(self, price: float, ts_ms: int, volume: float = 0.0) -> Optional[Candle]:
+        bucket = self._bucket_start(ts_ms)
+        if self.current is None:
+            self.current = Candle(bucket, price, price, price, price, volume)
+            return None
+        if bucket == self.current.timestamp_ms:
+            self.current.high = max(self.current.high, price)
+            self.current.low = min(self.current.low, price)
+            self.current.close = price
+            self.current.volume += volume
+            return None
+        if bucket > self.current.timestamp_ms:
+            closed = self.current
+            self.current = Candle(bucket, price, price, price, price, volume)
+            return closed
+        return None
+
+
+class EMASniperStrategy:
+    """
+    Core 5-min NIFTY50 EMA 22 / EMA 44 crossover strategy with:
+    - Quality-scored crossover confirmation (filters weak/choppy crosses)
+    - Signal-candle SL triggered on 5-min candle close
+    - EMA 22 chasing trailing exit (5-min close)
+    - Real-time Profit-Jump Lock TSL (e.g. every +₹1,000 jump locks profit floor)
+    - Daily max loss circuit breaker (default ₹5,000, user-configurable)
+    """
+
+    def __init__(self, config: BotConfig):
+        self.config = config
+        self.candles: list[Candle] = []
+        self.ema22_series: list[Optional[float]] = []
+        self.ema44_series: list[Optional[float]] = []
+        self.position: Optional[ActivePosition] = None
+        self.closed_trades: list[ClosedTrade] = []
+        self.realized_pnl_rs: float = 0.0
+        self.trade_counter: int = 0
+        self.halted_reason: Optional[str] = None
+        self.last_decision: Optional[SignalDecision] = None
+
+    def load_history(self, candles: list[Candle]) -> None:
+        self.candles = list(candles)
+        self._recompute_emas()
+
+    def _recompute_emas(self) -> None:
+        closes = [c.close for c in self.candles]
+        self.ema22_series = compute_ema_series(closes, self.config.ema_fast)
+        self.ema44_series = compute_ema_series(closes, self.config.ema_slow)
+
+    def _append_candle_ema(self, candle: Candle) -> None:
+        self.candles.append(candle)
+        n = len(self.candles)
+        if n < self.config.ema_fast:
+            self.ema22_series.append(None)
+        elif n == self.config.ema_fast or self.ema22_series[-1] is None:
+            self.ema22_series.append(sum(c.close for c in self.candles) / self.config.ema_fast)
+        else:
+            k22 = 2.0 / (self.config.ema_fast + 1)
+            prev22 = self.ema22_series[-1]
+            assert prev22 is not None
+            self.ema22_series.append((candle.close - prev22) * k22 + prev22)
+
+        if n < self.config.ema_slow:
+            self.ema44_series.append(None)
+        elif n == self.config.ema_slow or self.ema44_series[-1] is None:
+            self.ema44_series.append(sum(c.close for c in self.candles) / self.config.ema_slow)
+        else:
+            k44 = 2.0 / (self.config.ema_slow + 1)
+            prev44 = self.ema44_series[-1]
+            assert prev44 is not None
+            self.ema44_series.append((candle.close - prev44) * k44 + prev44)
+
+    @property
+    def latest_ema22(self) -> Optional[float]:
+        return self.ema22_series[-1] if self.ema22_series else None
+
+    @property
+    def latest_ema44(self) -> Optional[float]:
+        return self.ema44_series[-1] if self.ema44_series else None
+
+    @property
+    def total_daily_pnl_rs(self) -> float:
+        unrealized = self.position.unrealized_pnl_rs if self.position else 0.0
+        return self.realized_pnl_rs + unrealized
+
+    def compute_atm_strike(self, spot: float) -> int:
+        return int(round(spot / 50.0) * 50)
+
+    def compute_lots(self, option_ltp: float, lot_size: int) -> int:
+        if self.config.sizing_mode == "FIXED_LOTS":
+            return max(1, int(self.config.lots))
+        cost_per_lot = max(option_ltp * lot_size, 1.0)
+        return max(1, int(self.config.capital_rs // cost_per_lot))
+
+    def _count_recent_crosses(self, lookback: int) -> int:
+        """Counts 22/44 crossovers in the prior `lookback` bars (excluding current bar)."""
+        n = len(self.candles)
+        if n < self.config.ema_slow + 3:
+            return 0
+        start = max(self.config.ema_slow, n - 1 - lookback)
+        crosses = 0
+        for i in range(start, n - 1):
+            p22, p44 = self.ema22_series[i - 1], self.ema44_series[i - 1]
+            c22, c44 = self.ema22_series[i], self.ema44_series[i]
+            if None in (p22, p44, c22, c44):
+                continue
+            prev_diff = p22 - p44
+            curr_diff = c22 - c44
+            if (prev_diff <= 0 < curr_diff) or (prev_diff >= 0 > curr_diff):
+                crosses += 1
+        return crosses
+
+    def evaluate_signal(self, candle: Candle) -> SignalDecision:
+        """Evaluates the most recently closed 5-min candle for a quality 22/44 crossover."""
+        n = len(self.candles)
+        if n < self.config.ema_slow + 2:
+            return SignalDecision(
+                action="WAIT",
+                direction=None,
+                quality_score=0,
+                ema22=self.latest_ema22,
+                ema44=self.latest_ema44,
+                candle=candle,
+                reason=f"Warming up indicators ({n}/{self.config.ema_slow + 2} candles).",
+            )
+
+        c22, c44 = self.ema22_series[-1], self.ema44_series[-1]
+        p22, p44 = self.ema22_series[-2], self.ema44_series[-2]
+        assert c22 is not None and c44 is not None and p22 is not None and p44 is not None
+
+        prev_diff = p22 - p44
+        curr_diff = c22 - c44
+        tol = self.config.touch_tolerance_pts
+
+        bullish_cross = (prev_diff <= tol) and (curr_diff > 0) and (curr_diff > prev_diff) and (
+            prev_diff <= 0 or (abs(prev_diff) <= tol and curr_diff > tol)
+        )
+        bearish_cross = (prev_diff >= -tol) and (curr_diff < 0) and (curr_diff < prev_diff) and (
+            prev_diff >= 0 or (abs(prev_diff) <= tol and curr_diff < -tol)
+        )
+
+        if not bullish_cross and not bearish_cross:
+            return SignalDecision(
+                action="WAIT",
+                direction=None,
+                quality_score=0,
+                ema22=c22,
+                ema44=c44,
+                candle=candle,
+                reason="No 22/44 EMA crossover on this 5-min close.",
+            )
+
+        direction: Literal["CE", "PE"] = "CE" if bullish_cross else "PE"
+        checks: list[QualityCheck] = []
+
+        # 1. Candle direction & close on right side of EMA 22 (30 pts, mandatory)
+        if direction == "CE":
+            dir_ok = candle.is_bullish and candle.close > c22
+            dir_detail = f"Bullish close {candle.close:.1f} > EMA22 {c22:.1f}"
+        else:
+            dir_ok = candle.is_bearish and candle.close < c22
+            dir_detail = f"Bearish close {candle.close:.1f} < EMA22 {c22:.1f}"
+        checks.append(QualityCheck("Direction & Close vs EMA22", dir_ok, dir_detail, 30))
+
+        # 2. Body strength ratio (20 pts)
+        body_ok = candle.body_ratio >= self.config.min_body_ratio
+        checks.append(
+            QualityCheck(
+                "Candle Body Strength",
+                body_ok,
+                f"Body {candle.body_ratio * 100:.0f}% (min {self.config.min_body_ratio * 100:.0f}%)",
+                20,
+            )
+        )
+
+        # 3. Candle range sanity — not dead, not freak spike (15 pts)
+        rng = candle.range_pts
+        rng_ok = self.config.min_candle_range_pts <= rng <= self.config.max_candle_range_pts
+        checks.append(
+            QualityCheck(
+                "Candle Range Sanity",
+                rng_ok,
+                f"Range {rng:.1f} pts ({self.config.min_candle_range_pts:.0f}–{self.config.max_candle_range_pts:.0f})",
+                15,
+            )
+        )
+
+        # 4. Anti-chop filter (20 pts)
+        recent_crosses = self._count_recent_crosses(self.config.chop_lookback_bars)
+        chop_ok = recent_crosses <= self.config.max_recent_crosses
+        checks.append(
+            QualityCheck(
+                "Anti-Chop Filter",
+                chop_ok,
+                f"{recent_crosses} prior cross(es) in {self.config.chop_lookback_bars} bars",
+                20,
+            )
+        )
+
+        # 5. EMA 22 slope momentum (15 pts)
+        slope = c22 - p22
+        slope_ok = (slope >= self.config.min_ema_slope_pts) if direction == "CE" else (slope <= -self.config.min_ema_slope_pts)
+        checks.append(
+            QualityCheck(
+                "EMA 22 Slope Momentum",
+                slope_ok,
+                f"Slope {slope:+.2f} pts/bar",
+                15,
+            )
+        )
+
+        # 6. Slow EMA 44 trend slope gate (mandatory when require_ema44_slope=True)
+        ema44_ok = True
+        lb = max(1, int(self.config.ema44_slope_lookback))
+        if self.config.require_ema44_slope:
+            if len(self.ema44_series) > lb and self.ema44_series[-1 - lb] is not None:
+                prev44 = self.ema44_series[-1 - lb]
+                assert prev44 is not None
+                s44 = c44 - prev44
+                ema44_ok = (s44 > 0) if direction == "CE" else (s44 < 0)
+                checks.append(
+                    QualityCheck(
+                        "EMA 44 Trend Slope",
+                        ema44_ok,
+                        f"EMA44 Δ{lb}b {s44:+.2f} pts",
+                        0,
+                    )
+                )
+
+        score = sum(c.weight for c in checks if c.passed)
+        passed = dir_ok and ema44_ok and score >= self.config.min_quality_score
+
+        if passed:
+            action: Literal["BUY_CE", "BUY_PE", "WAIT", "REJECTED"] = "BUY_CE" if direction == "CE" else "BUY_PE"
+            reason = f"Quality {direction} crossover confirmed (score {score}/100)."
+        else:
+            action = "REJECTED"
+            failed = ", ".join(c.name for c in checks if not c.passed)
+            reason = f"{direction} cross filtered out (score {score}/100; failed: {failed})."
+
+        return SignalDecision(
+            action=action,
+            direction=direction,
+            quality_score=score,
+            ema22=c22,
+            ema44=c44,
+            candle=candle,
+            checks=checks,
+            reason=reason,
+        )
+
+    def on_candle_close(self, candle: Candle) -> dict:
+        """
+        Processes a newly closed 5-min candle.
+        Returns an action dict: {"exit_reason": Optional[str], "entry_decision": Optional[SignalDecision]}.
+        """
+        self._append_candle_ema(candle)
+        c22 = self.latest_ema22
+        exit_reason: Optional[str] = None
+
+        # 1. Check active position exits on 5-min close
+        if self.position is not None:
+            pos = self.position
+            if pos.option_type == "CE":
+                if self.config.sl_on_candle_close and candle.close < pos.sl_spot_level:
+                    exit_reason = f"5m Close SL Hit (Close {candle.close:.1f} < Signal Low SL {pos.sl_spot_level:.1f})"
+                elif self.config.enable_ema22_trail and c22 is not None and candle.close < c22:
+                    exit_reason = f"EMA 22 Trail Exit (Close {candle.close:.1f} < EMA22 {c22:.1f})"
+            else:  # PE
+                if self.config.sl_on_candle_close and candle.close > pos.sl_spot_level:
+                    exit_reason = f"5m Close SL Hit (Close {candle.close:.1f} > Signal High SL {pos.sl_spot_level:.1f})"
+                elif self.config.enable_ema22_trail and c22 is not None and candle.close > c22:
+                    exit_reason = f"EMA 22 Trail Exit (Close {candle.close:.1f} > EMA22 {c22:.1f})"
+
+        # 2. Evaluate fresh signal (also catches opposite crossover reversal)
+        decision = self.evaluate_signal(candle)
+        self.last_decision = decision
+
+        if self.position is not None and exit_reason is None:
+            if (self.position.option_type == "CE" and decision.direction == "PE") or (
+                self.position.option_type == "PE" and decision.direction == "CE"
+            ):
+                exit_reason = f"Opposite 22/44 Crossover Reversal ({decision.direction})"
+
+        return {"exit_reason": exit_reason, "entry_decision": decision}
+
+    def on_option_tick(self, option_price: float) -> Optional[str]:
+        """
+        Updates active position P&L on every live tick and checks:
+        1. Daily Max Loss circuit breaker
+        2. Profit-Jump Lock TSL (e.g., every +₹1,000 profit jump locks profit floor)
+        Returns an exit reason string if immediate exit is required, else None.
+        """
+        if self.position is None:
+            return None
+
+        pos = self.position
+        pos.current_option_price = option_price
+        pnl = pos.unrealized_pnl_rs
+        if pnl > pos.peak_pnl_rs:
+            pos.peak_pnl_rs = pnl
+
+        # 1. Daily Max Loss Circuit Breaker
+        if self.total_daily_pnl_rs <= -abs(self.config.max_daily_loss_rs):
+            self.halted_reason = (
+                f"Max daily loss limit reached (₹{self.total_daily_pnl_rs:,.2f} <= -₹{self.config.max_daily_loss_rs:,.0f})"
+            )
+            return self.halted_reason
+
+        # 2. Profit-Jump Lock TSL
+        if self.config.enable_profit_jump_tsl and self.config.profit_jump_step_rs > 0:
+            step = self.config.profit_jump_step_rs
+            gap = self.config.profit_lock_gap_rs
+            if pnl >= step:
+                jumps = math.floor(pnl / step)
+                new_floor = (jumps * step) - gap
+                if pos.locked_profit_rs is None or new_floor > pos.locked_profit_rs:
+                    pos.locked_profit_rs = new_floor
+                    pos.tsl_active = True
+
+            if pos.tsl_active and pos.locked_profit_rs is not None and pnl <= pos.locked_profit_rs:
+                return (
+                    f"Profit-Jump TSL Triggered (P&L ₹{pnl:,.0f} hit locked floor ₹{pos.locked_profit_rs:,.0f}, "
+                    f"peak ₹{pos.peak_pnl_rs:,.0f})"
+                )
+
+        return None
+
+    def can_enter_new_trade(self, now_ist: datetime) -> tuple[bool, str]:
+        if self.halted_reason:
+            return False, self.halted_reason
+        if self.total_daily_pnl_rs <= -abs(self.config.max_daily_loss_rs):
+            self.halted_reason = f"Max daily loss ₹{self.config.max_daily_loss_rs:,.0f} reached."
+            return False, self.halted_reason
+        if self.config.max_trades_per_day > 0 and len(self.closed_trades) >= self.config.max_trades_per_day:
+            return False, f"Max trades/day ({self.config.max_trades_per_day}) reached."
+        hhmm = now_ist.strftime("%H:%M")
+        if hhmm < self.config.entry_start_ist or hhmm > self.config.entry_end_ist:
+            return False, f"Outside entry window ({self.config.entry_start_ist}–{self.config.entry_end_ist} IST)."
+        return True, "OK"
+
+    def open_position(
+        self,
+        *,
+        option_type: Literal["CE", "PE"],
+        symbol: str,
+        instrument_id: int,
+        strike: int,
+        qty: int,
+        lots: int,
+        entry_option_price: float,
+        signal_candle: Candle,
+        quality_score: int,
+        now_ist: datetime,
+        broker_order_id: Optional[str] = None,
+    ) -> ActivePosition:
+        self.trade_counter += 1
+        sl_level = (
+            signal_candle.low - self.config.sl_buffer_pts
+            if option_type == "CE"
+            else signal_candle.high + self.config.sl_buffer_pts
+        )
+        pos = ActivePosition(
+            trade_id=self.trade_counter,
+            option_type=option_type,
+            symbol=symbol,
+            instrument_id=instrument_id,
+            strike=strike,
+            qty=qty,
+            lots=lots,
+            entry_option_price=entry_option_price,
+            current_option_price=entry_option_price,
+            entry_spot=signal_candle.close,
+            signal_candle_low=signal_candle.low,
+            signal_candle_high=signal_candle.high,
+            sl_spot_level=sl_level,
+            entry_time_ist=now_ist.strftime("%H:%M:%S"),
+            quality_score=quality_score,
+            broker_order_id=broker_order_id,
+        )
+        self.position = pos
+        return pos
+
+    def close_position(self, exit_price: float, exit_reason: str, now_ist: datetime) -> Optional[ClosedTrade]:
+        if self.position is None:
+            return None
+        pos = self.position
+        pnl = (exit_price - pos.entry_option_price) * pos.qty
+        self.realized_pnl_rs += pnl
+        trade = ClosedTrade(
+            trade_id=pos.trade_id,
+            option_type=pos.option_type,
+            symbol=pos.symbol,
+            strike=pos.strike,
+            qty=pos.qty,
+            lots=pos.lots,
+            entry_time_ist=pos.entry_time_ist,
+            exit_time_ist=now_ist.strftime("%H:%M:%S"),
+            entry_price=pos.entry_option_price,
+            exit_price=exit_price,
+            pnl_rs=pnl,
+            exit_reason=exit_reason,
+            quality_score=pos.quality_score,
+        )
+        self.closed_trades.append(trade)
+        self.position = None
+        if self.realized_pnl_rs <= -abs(self.config.max_daily_loss_rs):
+            self.halted_reason = f"Max daily loss ₹{self.config.max_daily_loss_rs:,.0f} reached."
+        return trade

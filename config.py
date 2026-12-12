@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, asdict
+from typing import Literal
+
+
+@dataclass
+class BotConfig:
+    # Execution mode
+    mode: Literal["PAPER", "LIVE"] = "PAPER"
+    feed_source: Literal["SIMULATOR", "SAHI"] = "SIMULATOR"
+
+    # Sahi API credentials (loaded from .env or UI; never logged)
+    sahi_key_id: str = ""
+    sahi_secret: str = ""
+    sahi_totp_secret: str = ""
+
+    # Position sizing
+    sizing_mode: Literal["FIXED_LOTS", "CAPITAL_BASED"] = "FIXED_LOTS"
+    lots: int = 1
+    capital_rs: float = 50000.0
+    default_lot_size: int = 65  # Updated dynamically from Sahi scrip master
+
+    # Risk limits (Max trades: 0 = unlimited; Max loss default ₹5,000)
+    max_daily_loss_rs: float = 5000.0
+    max_trades_per_day: int = 0  # 0 = No limit
+
+    # Strategy indicators (5-min NIFTY50 Spot, EMA 22 & EMA 44 only)
+    timeframe_min: int = 5
+    ema_fast: int = 22
+    ema_slow: int = 44
+
+    # Quality signal filters
+    min_body_ratio: float = 0.40       # Body >= 40% of high-low range
+    min_candle_range_pts: float = 12.0 # Skip dead tiny candles
+    max_candle_range_pts: float = 65.0 # Skip freak spike candles
+    max_recent_crosses: int = 1        # Anti-chop: max crosses in last 6 bars
+    chop_lookback_bars: int = 6
+    min_ema_slope_pts: float = 1.0     # Minimum EMA 22 directional slope
+    touch_tolerance_pts: float = 0.75  # Allows touch-and-break confirmation
+    min_quality_score: int = 100       # 0-100 minimum score to fire entry (100 = all 5 checks pass)
+    require_ema44_slope: bool = True   # Gate: EMA 44 must slope in trade direction
+    ema44_slope_lookback: int = 3      # Lookback bars for EMA 44 slope check
+
+    # Stop-loss & trailing exits ("Let Chart Move Run" defaults: TSL Off, EMA22 Trail Off)
+    sl_buffer_pts: float = 3.0         # Buffer beyond signal candle low/high
+    sl_on_candle_close: bool = True    # Trigger signal-candle SL on 5-min close
+    enable_ema22_trail: bool = False   # Optional: trail exit on 5-min close beyond EMA 22
+    enable_profit_jump_tsl: bool = False
+    profit_jump_step_rs: float = 1000.0  # Every +₹1,000 jump updates TSL floor (when enabled)
+    profit_lock_gap_rs: float = 500.0    # Distance behind jump step (when enabled)
+    broker_catastrophe_sl_pct: float = 30.0  # Hard broker SL safety net in LIVE mode
+
+    # Intraday session timing (IST)
+    entry_start_ist: str = "09:20"
+    entry_end_ist: str = "14:45"
+    square_off_ist: str = "15:15"
+    use_next_expiry_after_1300: bool = True
+
+    def to_public_dict(self) -> dict:
+        data = asdict(self)
+        # Mask secrets before sending to UI
+        data["sahi_secret"] = "••••••••" if self.sahi_secret else ""
+        data["sahi_totp_secret"] = "••••••••" if self.sahi_totp_secret else ""
+        return data
+
+    def validate(self) -> list[str]:
+        errors: list[str] = []
+        if self.max_daily_loss_rs <= 0:
+            errors.append("Max daily loss must be greater than ₹0.")
+        if self.sizing_mode == "FIXED_LOTS" and self.lots < 1:
+            errors.append("Lots must be at least 1.")
+        if self.sizing_mode == "CAPITAL_BASED" and self.capital_rs < 5000:
+            errors.append("Capital must be at least ₹5,000.")
+        if self.ema_fast >= self.ema_slow:
+            errors.append("Fast EMA must be smaller than Slow EMA.")
+        if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:
+            errors.append("Profit jump step must be at least ₹100.")
+        if self.enable_profit_jump_tsl and self.profit_lock_gap_rs < 0:
+            errors.append("Profit lock gap cannot be negative.")
+        if self.mode == "LIVE" and self.feed_source != "SAHI":
+            errors.append("LIVE mode requires feed_source='SAHI'.")
+        if self.feed_source == "SAHI" and (not self.sahi_key_id or not self.sahi_secret):
+            errors.append("Sahi API key_id and secret are required for SAHI feed.")
+        return errors

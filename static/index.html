@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sahi EMA 22/44 Intraday Sniper Bot</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --panel-2: #192233;
+      --border: #263248;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #3b82f6;
+      --cyan: #06b6d4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+    .badge {
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+    }
+    .badge-paper { background: rgba(59,130,246,0.18); color: #60a5fa; border: 1px solid rgba(59,130,246,0.4); }
+    .badge-live { background: rgba(239,68,68,0.2); color: #f87171; border: 1px solid rgba(239,68,68,0.5); }
+    .badge-idle { background: rgba(139,155,180,0.16); color: var(--muted); }
+    .badge-run { background: rgba(34,197,94,0.18); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }
+
+    .actions { display: flex; gap: 8px; align-items: center; }
+    button {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 7px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    button:hover { filter: brightness(1.12); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-start { background: #16a34a; border-color: #22c55e; color: #fff; }
+    .btn-stop { background: #b45309; border-color: #f59e0b; color: #fff; }
+    .btn-panic { background: #dc2626; border-color: #ef4444; color: #fff; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 330px 1fr;
+      gap: 14px;
+      padding: 14px 20px 24px;
+      max-width: 1560px;
+      margin: 0 auto;
+    }
+    @media (max-width: 1020px) { .grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .card h3 {
+      margin: 0 0 10px;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .stack { display: flex; flex-direction: column; gap: 14px; }
+
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+    .field label { font-size: 11px; color: var(--muted); }
+    .field input, .field select {
+      background: #0d131f;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      width: 100%;
+    }
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 8px;
+      background: #0d131f;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 8px;
+    }
+    .hint { font-size: 11px; color: var(--muted); line-height: 1.4; }
+    .tsl-preview {
+      font-size: 11px;
+      color: #38bdf8;
+      background: rgba(6,182,212,0.1);
+      border: 1px solid rgba(6,182,212,0.28);
+      padding: 6px 8px;
+      border-radius: 6px;
+      margin-bottom: 8px;
+    }
+
+    .kpi-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+    @media (max-width: 780px) { .kpi-row { grid-template-columns: repeat(2, 1fr); } }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .kpi .label { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .kpi .val { font-size: 20px; font-weight: 700; }
+    .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
+    .pos-green { color: var(--green); }
+    .pos-red { color: var(--red); }
+
+    .loss-bar-wrap {
+      height: 7px;
+      background: #0d131f;
+      border-radius: 99px;
+      overflow: hidden;
+      margin-top: 6px;
+      border: 1px solid var(--border);
+    }
+    .loss-bar { height: 100%; background: var(--red); width: 0%; transition: width 0.3s; }
+
+    canvas#chart {
+      width: 100%;
+      height: 270px;
+      background: #0b101a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: block;
+    }
+
+    .checks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .pill {
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+    }
+    .pill-ok { background: rgba(34,197,94,0.14); color: #4ade80; border-color: rgba(34,197,94,0.35); }
+    .pill-bad { background: rgba(239,68,68,0.14); color: #f87171; border-color: rgba(239,68,68,0.35); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 11px; font-weight: 600; }
+
+    .log-box {
+      max-height: 185px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      background: #0b101a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .log-line { padding: 3px 0; border-bottom: 1px dashed rgba(38,50,72,0.5); }
+    .log-TRADE { color: #38bdf8; }
+    .log-WARN { color: #fbbf24; }
+    .log-ERROR { color: #f87171; }
+    .log-INFO { color: #cbd5e1; }
+    .err-banner {
+      background: rgba(239,68,68,0.16);
+      border: 1px solid rgba(239,68,68,0.5);
+      color: #fca5a5;
+      padding: 8px 12px;
+      border-radius: 8px;
+      margin-bottom: 10px;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>SAHI EMA 22/44 SNIPER BOT</span>
+      <span id="modeBadge" class="badge badge-paper">PAPER MODE</span>
+      <span id="statusBadge" class="badge badge-idle">IDLE</span>
+    </div>
+    <div class="actions">
+      <button id="btnStart" class="btn-start" onclick="startBot()">Start Bot</button>
+      <button id="btnStop" class="btn-stop" onclick="stopBot()" disabled>Stop</button>
+      <button id="btnPanic" class="btn-panic" onclick="squareOff()">Emergency Square-Off</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- Left Settings Panel -->
+    <div class="stack">
+      <div class="card">
+        <h3>Pre-Start Controls &amp; Risk</h3>
+        <div id="errBanner" class="err-banner"></div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label>Execution Mode</label>
+            <select id="mode" onchange="syncPreview()">
+              <option value="PAPER" selected>PAPER (Simulated)</option>
+              <option value="LIVE">LIVE (Real Orders)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Market Data Feed</label>
+            <select id="feed_source">
+              <option value="SIMULATOR" selected>Built-in Simulator</option>
+              <option value="SAHI">Sahi Live API</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label>Max Daily Loss (₹) *</label>
+            <input id="max_daily_loss_rs" type="number" min="100" step="500" value="5000" />
+          </div>
+          <div class="field">
+            <label>Max Trades/Day (0 = No Limit)</label>
+            <input id="max_trades_per_day" type="number" min="0" step="1" value="0" />
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label>Position Sizing</label>
+            <select id="sizing_mode" onchange="toggleSizingInputs()">
+              <option value="FIXED_LOTS" selected>Fixed Lots</option>
+              <option value="CAPITAL_BASED">Capital Based (₹)</option>
+            </select>
+          </div>
+          <div class="field" id="lotsWrap">
+            <label>Lots (×65 NIFTY)</label>
+            <input id="lots" type="number" min="1" step="1" value="1" />
+          </div>
+          <div class="field" id="capWrap" style="display:none;">
+            <label>Capital (₹)</label>
+            <input id="capital_rs" type="number" min="5000" step="5000" value="50000" />
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Trailing Exit &amp; Profit-Jump TSL</h3>
+        <div class="toggle-row">
+          <span>EMA 22 Chasing Exit (5m Close)</span>
+          <input id="enable_ema22_trail" type="checkbox" onchange="syncPreview()" />
+        </div>
+        <div class="toggle-row">
+          <span>Profit-Jump Lock TSL</span>
+          <input id="enable_profit_jump_tsl" type="checkbox" onchange="syncPreview()" />
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>Profit Jump Step (₹)</label>
+            <input id="profit_jump_step_rs" type="number" min="100" step="250" value="1000" oninput="syncPreview()" />
+          </div>
+          <div class="field">
+            <label>Lock Trail Gap (₹)</label>
+            <input id="profit_lock_gap_rs" type="number" min="0" step="100" value="500" oninput="syncPreview()" />
+          </div>
+        </div>
+        <div id="tslPreview" class="tsl-preview"></div>
+        <div class="field">
+          <label>5m Signal-Candle SL Buffer (Spot pts)</label>
+          <input id="sl_buffer_pts" type="number" min="0" step="1" value="3" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Signal Quality Filters</h3>
+        <div class="form-grid">
+          <div class="field">
+            <label>Min Quality Score (0–100)</label>
+            <input id="min_quality_score" type="number" min="30" max="100" step="5" value="100" />
+          </div>
+          <div class="field">
+            <label>Min Body Ratio (0.1–0.9)</label>
+            <input id="min_body_ratio" type="number" min="0.1" max="0.9" step="0.05" value="0.40" />
+          </div>
+          <div class="field">
+            <label>Min Range (pts)</label>
+            <input id="min_candle_range_pts" type="number" min="5" step="1" value="12" />
+          </div>
+          <div class="field">
+            <label>Max Range (pts)</label>
+            <input id="max_candle_range_pts" type="number" min="20" step="5" value="65" />
+          </div>
+        </div>
+        <div class="toggle-row">
+          <span>Require EMA 44 Trend Slope</span>
+          <input id="require_ema44_slope" type="checkbox" checked />
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Sahi API Credentials (for SAHI feed)</h3>
+        <div class="field">
+          <label>API Key ID (pk_...)</label>
+          <input id="sahi_key_id" type="text" placeholder="pk_..." />
+        </div>
+        <div class="field">
+          <label>API Secret (sahi_sk_...)</label>
+          <input id="sahi_secret" type="password" placeholder="Loaded from .env or enter here" />
+        </div>
+        <div class="field">
+          <label>TOTP Setup Key (optional for auto-login)</label>
+          <input id="sahi_totp_secret" type="password" placeholder="Base32 TOTP secret" />
+        </div>
+        <div class="hint">Tip: Store keys in <code>.env</code> instead of typing them daily. Static IP is required only for LIVE orders.</div>
+      </div>
+    </div>
+
+    <!-- Right Live Telemetry Panel -->
+    <div class="stack">
+      <div class="kpi-row">
+        <div class="kpi">
+          <div class="label">NIFTY50 Spot (5m)</div>
+          <div id="kpiSpot" class="val">--</div>
+          <div id="kpiTime" class="sub">Tick: --:--:--</div>
+        </div>
+        <div class="kpi">
+          <div class="label">EMA 22 / EMA 44</div>
+          <div id="kpiEmas" class="val" style="font-size:16px;">-- / --</div>
+          <div id="kpiSpread" class="sub">Spread: --</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Daily P&amp;L (Realized + Live)</div>
+          <div id="kpiPnl" class="val">₹0.00</div>
+          <div class="loss-bar-wrap"><div id="lossBar" class="loss-bar"></div></div>
+          <div id="kpiLossCap" class="sub">Max Loss Cap: ₹5,000</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Last Signal Quality</div>
+          <div id="kpiQuality" class="val">--</div>
+          <div id="kpiTrades" class="sub">Trades Today: 0</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>NIFTY50 5-Min Chart — EMA 22 (Red) &amp; EMA 44 (Green)</span>
+          <span id="slLegend" style="color:#f59e0b;"></span>
+        </h3>
+        <canvas id="chart" width="1000" height="270"></canvas>
+        <div id="qualityChecks" class="checks"></div>
+      </div>
+
+      <div class="card">
+        <h3>Active Position &amp; TSL Monitor</h3>
+        <div id="positionBox" class="hint">No active position. Waiting for a quality 22/44 EMA crossover on 5-min close.</div>
+      </div>
+
+      <div class="card">
+        <h3>Trade Journal</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Contract</th>
+              <th>Qty</th>
+              <th>Entry</th>
+              <th>Exit</th>
+              <th>P&amp;L (₹)</th>
+              <th>Score</th>
+              <th>Exit Reason</th>
+            </tr>
+          </thead>
+          <tbody id="tradesBody">
+            <tr><td colspan="8" class="hint">No closed trades yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>Live Engine Log</h3>
+        <div id="logBox" class="log-box"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let hydrated = false;
+
+    function toggleSizingInputs() {
+      const mode = document.getElementById("sizing_mode").value;
+      document.getElementById("lotsWrap").style.display = mode === "FIXED_LOTS" ? "flex" : "none";
+      document.getElementById("capWrap").style.display = mode === "CAPITAL_BASED" ? "flex" : "none";
+    }
+
+    function syncPreview() {
+      const step = Number(document.getElementById("profit_jump_step_rs").value) || 1000;
+      const gap = Number(document.getElementById("profit_lock_gap_rs").value) || 0;
+      const tslOn = document.getElementById("enable_profit_jump_tsl").checked;
+      const emaTrailOn = document.getElementById("enable_ema22_trail").checked;
+      const el = document.getElementById("tslPreview");
+      if (!tslOn && !emaTrailOn) {
+        el.textContent = "Let Chart Run mode: exits on 5m Candle SL, Opposite 22/44 Cross, Max Loss, or 15:15 Square-Off.";
+      } else if (!tslOn) {
+        el.textContent = "Profit-Jump TSL disabled (using 5m Candle SL + EMA 22 Trail).";
+      } else {
+        el.textContent = `TSL Ladder: +₹${step} → Lock ₹${step - gap} | +₹${step*2} → Lock ₹${step*2 - gap} | +₹${step*3} → Lock ₹${step*3 - gap}`;
+      }
+      const mode = document.getElementById("mode").value;
+      const b = document.getElementById("modeBadge");
+      b.textContent = mode + " MODE";
+      b.className = "badge " + (mode === "LIVE" ? "badge-live" : "badge-paper");
+    }
+
+    function collectConfig() {
+      return {
+        mode: document.getElementById("mode").value,
+        feed_source: document.getElementById("feed_source").value,
+        max_daily_loss_rs: Number(document.getElementById("max_daily_loss_rs").value),
+        max_trades_per_day: Number(document.getElementById("max_trades_per_day").value),
+        sizing_mode: document.getElementById("sizing_mode").value,
+        lots: Number(document.getElementById("lots").value),
+        capital_rs: Number(document.getElementById("capital_rs").value),
+        enable_ema22_trail: document.getElementById("enable_ema22_trail").checked,
+        enable_profit_jump_tsl: document.getElementById("enable_profit_jump_tsl").checked,
+        profit_jump_step_rs: Number(document.getElementById("profit_jump_step_rs").value),
+        profit_lock_gap_rs: Number(document.getElementById("profit_lock_gap_rs").value),
+        sl_buffer_pts: Number(document.getElementById("sl_buffer_pts").value),
+        min_quality_score: Number(document.getElementById("min_quality_score").value),
+        min_body_ratio: Number(document.getElementById("min_body_ratio").value),
+        min_candle_range_pts: Number(document.getElementById("min_candle_range_pts").value),
+        max_candle_range_pts: Number(document.getElementById("max_candle_range_pts").value),
+        require_ema44_slope: document.getElementById("require_ema44_slope").checked,
+        sahi_key_id: document.getElementById("sahi_key_id").value,
+        sahi_secret: document.getElementById("sahi_secret").value,
+        sahi_totp_secret: document.getElementById("sahi_totp_secret").value,
+      };
+    }
+
+    function showError(msg) {
+      const el = document.getElementById("errBanner");
+      if (!msg) { el.style.display = "none"; return; }
+      el.textContent = msg;
+      el.style.display = "block";
+    }
+
+    async function startBot() {
+      showError("");
+      const cfg = collectConfig();
+      if (cfg.mode === "LIVE" && !confirm("Start bot in LIVE mode with REAL Sahi orders?")) return;
+      const res = await fetch("/api/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: cfg }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        showError(err.detail || "Failed to start bot.");
+      }
+    }
+
+    async function stopBot() {
+      await fetch("/api/stop", { method: "POST" });
+    }
+
+    async function squareOff() {
+      if (!confirm("Square off active position immediately?")) return;
+      await fetch("/api/square-off", { method: "POST" });
+    }
+
+    function drawChart(bars, pos) {
+      const canvas = document.getElementById("chart");
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      if (!bars || bars.length < 2) return;
+
+      let minP = Infinity, maxP = -Infinity;
+      for (const b of bars) {
+        minP = Math.min(minP, b.low, b.ema22 ?? b.low, b.ema44 ?? b.low);
+        maxP = Math.max(maxP, b.high, b.ema22 ?? b.high, b.ema44 ?? b.high);
+      }
+      if (pos) {
+        minP = Math.min(minP, pos.sl_spot_level);
+        maxP = Math.max(maxP, pos.sl_spot_level);
+      }
+      const pad = (maxP - minP) * 0.08 || 10;
+      minP -= pad; maxP += pad;
+
+      const xOf = (i) => 18 + (i / (bars.length - 1)) * (W - 76);
+      const yOf = (p) => H - 18 - ((p - minP) / (maxP - minP)) * (H - 36);
+
+      // Grid lines
+      ctx.strokeStyle = "#1b2538";
+      ctx.lineWidth = 1;
+      for (let g = 0; g < 4; g++) {
+        const py = 18 + (g / 3) * (H - 36);
+        ctx.beginPath(); ctx.moveTo(12, py); ctx.lineTo(W - 58, py); ctx.stroke();
+        const priceVal = maxP - (g / 3) * (maxP - minP);
+        ctx.fillStyle = "#64748b";
+        ctx.font = "11px monospace";
+        ctx.fillText(priceVal.toFixed(0), W - 52, py + 4);
+      }
+
+      // Candlesticks
+      const cw = Math.max(3, Math.floor((W - 90) / bars.length * 0.65));
+      bars.forEach((b, i) => {
+        const x = xOf(i);
+        const up = b.close >= b.open;
+        ctx.strokeStyle = up ? "#22c55e" : "#ef4444";
+        ctx.fillStyle = up ? "#22c55e" : "#ef4444";
+        ctx.beginPath();
+        ctx.moveTo(x, yOf(b.high));
+        ctx.lineTo(x, yOf(b.low));
+        ctx.stroke();
+        const top = yOf(Math.max(b.open, b.close));
+        const bot = yOf(Math.min(b.open, b.close));
+        ctx.fillRect(x - cw / 2, top, cw, Math.max(2, bot - top));
+      });
+
+      // EMA 44 (green) & EMA 22 (red)
+      const drawLine = (key, color) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        let started = false;
+        bars.forEach((b, i) => {
+          if (b[key] == null) return;
+          const x = xOf(i), y = yOf(b[key]);
+          if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+      drawLine("ema44", "#22c55e");
+      drawLine("ema22", "#ef4444");
+
+      // Active SL line
+      const leg = document.getElementById("slLegend");
+      if (pos) {
+        const sy = yOf(pos.sl_spot_level);
+        ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(12, sy); ctx.lineTo(W - 58, sy); ctx.stroke();
+        ctx.setLineDash([]);
+        leg.textContent = `5m Close SL: ${pos.sl_spot_level.toFixed(1)}`;
+      } else {
+        leg.textContent = "";
+      }
+    }
+
+    function render(state) {
+      if (!hydrated && state.config) {
+        hydrated = true;
+        for (const [k, v] of Object.entries(state.config)) {
+          const el = document.getElementById(k);
+          if (!el) continue;
+          if (el.type === "checkbox") el.checked = Boolean(v);
+          else if (v !== null && v !== undefined) el.value = v;
+        }
+        toggleSizingInputs();
+        syncPreview();
+      }
+
+      document.getElementById("btnStart").disabled = state.running;
+      document.getElementById("btnStop").disabled = !state.running;
+      const sb = document.getElementById("statusBadge");
+      sb.textContent = state.status_text;
+      if (state.halted_reason) showError("HALTED: " + state.halted_reason);
+      sb.className = "badge " + (state.running ? "badge-run" : "badge-idle");
+
+      document.getElementById("kpiSpot").textContent = state.last_spot ? state.last_spot.toFixed(2) : "--";
+      document.getElementById("kpiTime").textContent = "Tick: " + state.last_tick_time;
+      document.getElementById("kpiEmas").innerHTML =
+        `<span style="color:#ef4444">${state.ema22 ?? "--"}</span> / <span style="color:#22c55e">${state.ema44 ?? "--"}</span>`;
+      document.getElementById("kpiSpread").textContent =
+        "Spread (22-44): " + (state.ema_spread != null ? (state.ema_spread >= 0 ? "+" : "") + state.ema_spread : "--");
+
+      const pnl = state.total_daily_pnl_rs || 0;
+      const pnlEl = document.getElementById("kpiPnl");
+      pnlEl.textContent = (pnl >= 0 ? "+₹" : "-₹") + Math.abs(pnl).toLocaleString("en-IN", { minimumFractionDigits: 2 });
+      pnlEl.className = "val " + (pnl >= 0 ? "pos-green" : "pos-red");
+
+      const lossPct = pnl < 0 ? Math.min(100, (Math.abs(pnl) / state.max_daily_loss_rs) * 100) : 0;
+      document.getElementById("lossBar").style.width = lossPct + "%";
+      document.getElementById("kpiLossCap").textContent = `Max Loss Cap: ₹${Number(state.max_daily_loss_rs).toLocaleString("en-IN")}`;
+      document.getElementById("kpiTrades").textContent = `Trades Today: ${state.trade_count}`;
+
+      if (state.last_decision) {
+        const d = state.last_decision;
+        document.getElementById("kpiQuality").textContent = d.direction ? `${d.quality_score}/100 (${d.action})` : "WAIT";
+        const box = document.getElementById("qualityChecks");
+        box.innerHTML = (d.checks || []).map(c =>
+          `<span class="pill ${c.passed ? "pill-ok" : "pill-bad"}">${c.passed ? "✓" : "✗"} ${c.name}: ${c.detail}</span>`
+        ).join("");
+      }
+
+      const pBox = document.getElementById("positionBox");
+      if (state.position) {
+        const p = state.position;
+        const cls = p.unrealized_pnl_rs >= 0 ? "pos-green" : "pos-red";
+        pBox.innerHTML = `
+          <table>
+            <thead><tr><th>Contract</th><th>Qty</th><th>Entry ₹</th><th>LTP ₹</th><th>5m Close SL (Spot)</th><th>Peak P&L</th><th>Locked TSL Floor</th><th>Live P&L</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><strong>${p.symbol}</strong></td>
+                <td>${p.qty} (${p.lots}L)</td>
+                <td>${p.entry_option_price.toFixed(2)}</td>
+                <td>${p.current_option_price.toFixed(2)}</td>
+                <td style="color:#f59e0b">${p.sl_spot_level.toFixed(1)}</td>
+                <td>₹${p.peak_pnl_rs.toFixed(0)}</td>
+                <td style="color:#38bdf8">${
+                  !state.config.enable_profit_jump_tsl
+                    ? "Off (Chart Run)"
+                    : (p.tsl_active ? "₹" + p.locked_profit_rs.toFixed(0) : "Armed @ +₹" + state.config.profit_jump_step_rs)
+                }</td>
+                <td class="${cls}"><strong>${p.unrealized_pnl_rs >= 0 ? "+" : ""}₹${p.unrealized_pnl_rs.toFixed(2)}</strong></td>
+              </tr>
+            </tbody>
+          </table>`;
+      } else {
+        pBox.innerHTML = `<span class="hint">No active position. Waiting for a quality 22/44 EMA crossover on 5-min close.</span>`;
+      }
+
+      const tb = document.getElementById("tradesBody");
+      if (state.closed_trades && state.closed_trades.length) {
+        tb.innerHTML = state.closed_trades.map(t => `
+          <tr>
+            <td>${t.trade_id}</td>
+            <td><strong>${t.symbol}</strong></td>
+            <td>${t.qty}</td>
+            <td>${t.entry_price.toFixed(2)}</td>
+            <td>${t.exit_price.toFixed(2)}</td>
+            <td class="${t.pnl_rs >= 0 ? "pos-green" : "pos-red"}"><strong>${t.pnl_rs >= 0 ? "+" : ""}₹${t.pnl_rs.toFixed(2)}</strong></td>
+            <td>${t.quality_score}</td>
+            <td>${t.exit_reason}</td>
+          </tr>`).join("");
+      }
+
+      document.getElementById("logBox").innerHTML = (state.events || []).map(e =>
+        `<div class="log-line log-${e.level}">[${e.time}] [${e.level}] ${e.message}</div>`
+      ).join("");
+
+      drawChart(state.chart_bars, state.position);
+    }
+
+    function connectWS() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      ws.onmessage = (ev) => render(JSON.parse(ev.data));
+      ws.onclose = () => setTimeout(connectWS, 1500);
+    }
+    syncPreview();
+    connectWS();
+  </script>
+</body>
+</html>

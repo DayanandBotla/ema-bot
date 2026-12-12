@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 from collections import Counter
 from datetime import datetime
@@ -55,7 +56,7 @@ def parse_timestamp_ms(val: str) -> int:
 
 
 def load_candles_from_csv(path: str) -> list[Candle]:
-    candles: list[Candle] = []
+    by_ts: dict[int, Candle] = {}
     with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         if not reader.fieldnames:
@@ -64,19 +65,29 @@ def load_candles_from_csv(path: str) -> list[Candle]:
         ts_col = next((fields[k] for k in ("timestamp", "datetime", "date", "time") if k in fields), None)
         if not ts_col:
             raise ValueError("CSV must contain a timestamp/datetime/date/time column.")
+        for col in ("open", "high", "low", "close"):
+            if col not in fields:
+                raise ValueError(f"CSV missing required '{col}' column.")
         for row in reader:
-            candles.append(
-                Candle(
-                    timestamp_ms=parse_timestamp_ms(row[ts_col]),
-                    open=float(row[fields["open"]]),
-                    high=float(row[fields["high"]]),
-                    low=float(row[fields["low"]]),
-                    close=float(row[fields["close"]]),
-                    volume=float(row[fields["volume"]]) if "volume" in fields and row[fields["volume"]] else 0.0,
-                )
+            ts_ms = parse_timestamp_ms(row[ts_col])
+            o = float(row[fields["open"]])
+            h = float(row[fields["high"]])
+            l = float(row[fields["low"]])
+            c = float(row[fields["close"]])
+            vol = float(row[fields["volume"]]) if "volume" in fields and row[fields["volume"]] else 0.0
+            if not all(math.isfinite(v) and v > 0 for v in (o, h, l, c)):
+                continue
+            if h < max(o, c) or l > min(o, c):
+                continue
+            by_ts[ts_ms] = Candle(
+                timestamp_ms=ts_ms,
+                open=o,
+                high=h,
+                low=l,
+                close=c,
+                volume=vol if math.isfinite(vol) else 0.0,
             )
-    candles.sort(key=lambda c: c.timestamp_ms)
-    return candles
+    return [by_ts[ts] for ts in sorted(by_ts)]
 
 
 def estimate_atm_option_price(
@@ -196,7 +207,7 @@ def run_backtest(
             favorable_spot = candle.high if pos.option_type == "CE" else candle.low
             adverse_spot = candle.low if pos.option_type == "CE" else candle.high
             check_spots = (
-                (favorable_spot, adverse_spot, candle.close)
+                (adverse_spot, favorable_spot, candle.close)
                 if config.enable_profit_jump_tsl
                 else (adverse_spot, candle.close)
             )
@@ -271,6 +282,23 @@ def run_backtest(
                 )
                 entry_ts_ms = candle.timestamp_ms
 
+        peak_equity = max(peak_equity, cum_pnl)
+        max_drawdown = max(max_drawdown, peak_equity - cum_pnl)
+
+    # Close any open trade at the end of the dataset so no position is silently dropped
+    if strat.position is not None and candles:
+        last_candle = candles[-1]
+        last_dt = datetime.fromtimestamp(last_candle.timestamp_ms / 1000.0, tz=IST)
+        held_min = max(0.0, (last_candle.timestamp_ms - (entry_ts_ms or last_candle.timestamp_ms)) / 60_000.0)
+        opt_px = estimate_atm_option_price(
+            strat.position.entry_spot,
+            last_candle.close,
+            strat.position.option_type,
+            base_premium=base_premium,
+            held_minutes=held_min,
+            theta_pts_per_hr=theta_pts_per_hr,
+        )
+        finalize_exit(opt_px, "End of Dataset Close", last_dt, last_candle.timestamp_ms)
         peak_equity = max(peak_equity, cum_pnl)
         max_drawdown = max(max_drawdown, peak_equity - cum_pnl)
 

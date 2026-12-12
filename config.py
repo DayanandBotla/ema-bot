@@ -65,6 +65,8 @@ class BotConfig:
         return data
 
     def validate(self) -> list[str]:
+        import re
+
         errors: list[str] = []
         if self.max_daily_loss_rs <= 0:
             errors.append("Max daily loss must be greater than ₹0.")
@@ -74,10 +76,29 @@ class BotConfig:
             errors.append("Capital must be at least ₹5,000.")
         if self.ema_fast >= self.ema_slow:
             errors.append("Fast EMA must be smaller than Slow EMA.")
+        if not (0 <= self.min_quality_score <= 100):
+            errors.append("Min quality score must be between 0 and 100.")
+        if self.sl_buffer_pts < 0:
+            errors.append("SL buffer cannot be negative.")
+        if not (0.0 < self.min_body_ratio <= 1.0):
+            errors.append("Min body ratio must be in (0, 1].")
+        if self.min_candle_range_pts <= 0 or self.min_candle_range_pts >= self.max_candle_range_pts:
+            errors.append("Min candle range must be > 0 and smaller than max candle range.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:
             errors.append("Profit jump step must be at least ₹100.")
         if self.enable_profit_jump_tsl and self.profit_lock_gap_rs < 0:
             errors.append("Profit lock gap cannot be negative.")
+        hhmm_re = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+        for label, val in (
+            ("entry_start_ist", self.entry_start_ist),
+            ("entry_end_ist", self.entry_end_ist),
+            ("square_off_ist", self.square_off_ist),
+        ):
+            if not hhmm_re.match(val):
+                errors.append(f"{label} must be HH:MM (24h).")
+        if hhmm_re.match(self.entry_start_ist) and hhmm_re.match(self.entry_end_ist) and hhmm_re.match(self.square_off_ist):
+            if not (self.entry_start_ist < self.entry_end_ist <= self.square_off_ist):
+                errors.append("Session times must satisfy entry_start_ist < entry_end_ist <= square_off_ist.")
         if self.mode == "LIVE" and self.feed_source != "SAHI":
             errors.append("LIVE mode requires feed_source='SAHI'.")
         if self.feed_source == "SAHI" and (not self.sahi_key_id or not self.sahi_secret):

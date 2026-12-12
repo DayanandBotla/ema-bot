@@ -211,6 +211,16 @@ class CandleAggregator:
             return closed
         return None
 
+    def flush_if_elapsed(self, now_ms: int) -> Optional[Candle]:
+        """Emits the active bar once wall-clock time enters the next timeframe bucket."""
+        if self.current is None:
+            return None
+        if self._bucket_start(now_ms) > self.current.timestamp_ms:
+            closed = self.current
+            self.current = None
+            return closed
+        return None
+
 
 class EMASniperStrategy:
     """
@@ -235,7 +245,8 @@ class EMASniperStrategy:
         self.last_decision: Optional[SignalDecision] = None
 
     def load_history(self, candles: list[Candle]) -> None:
-        self.candles = list(candles)
+        by_ts = {c.timestamp_ms: c for c in candles}
+        self.candles = [by_ts[ts] for ts in sorted(by_ts)]
         self._recompute_emas()
 
     def _recompute_emas(self) -> None:
@@ -249,7 +260,8 @@ class EMASniperStrategy:
         if n < self.config.ema_fast:
             self.ema22_series.append(None)
         elif n == self.config.ema_fast or self.ema22_series[-1] is None:
-            self.ema22_series.append(sum(c.close for c in self.candles) / self.config.ema_fast)
+            seed = self.candles[-self.config.ema_fast :]
+            self.ema22_series.append(sum(c.close for c in seed) / self.config.ema_fast)
         else:
             k22 = 2.0 / (self.config.ema_fast + 1)
             prev22 = self.ema22_series[-1]
@@ -259,7 +271,8 @@ class EMASniperStrategy:
         if n < self.config.ema_slow:
             self.ema44_series.append(None)
         elif n == self.config.ema_slow or self.ema44_series[-1] is None:
-            self.ema44_series.append(sum(c.close for c in self.candles) / self.config.ema_slow)
+            seed = self.candles[-self.config.ema_slow :]
+            self.ema44_series.append(sum(c.close for c in seed) / self.config.ema_slow)
         else:
             k44 = 2.0 / (self.config.ema_slow + 1)
             prev44 = self.ema44_series[-1]
@@ -450,6 +463,19 @@ class EMASniperStrategy:
         Processes a newly closed 5-min candle.
         Returns an action dict: {"exit_reason": Optional[str], "entry_decision": Optional[SignalDecision]}.
         """
+        if self.candles and candle.timestamp_ms <= self.candles[-1].timestamp_ms:
+            return {
+                "exit_reason": None,
+                "entry_decision": SignalDecision(
+                    action="WAIT",
+                    direction=None,
+                    quality_score=0,
+                    ema22=self.latest_ema22,
+                    ema44=self.latest_ema44,
+                    candle=candle,
+                    reason="Duplicate or stale candle timestamp ignored.",
+                ),
+            }
         self._append_candle_ema(candle)
         c22 = self.latest_ema22
         exit_reason: Optional[str] = None

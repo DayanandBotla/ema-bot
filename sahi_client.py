@@ -31,6 +31,7 @@ class SahiBrokerAdapter:
         self.nifty_instrument_id: Optional[int] = None
         self._instruments_cache: list[dict] = []
         self._unified_cb: Optional[Callable[[dict, dict], None]] = None
+        self._subscribed_ids: set[int] = set()
 
     def connect(self) -> dict:
         try:
@@ -110,7 +111,7 @@ class SahiBrokerAdapter:
             "freeze_quantity": int(chosen.get("freeze_quantity") or 1800),
         }
 
-    def fetch_historical_candles(self, instrument_id: int, days: int = 5) -> list[Candle]:
+    def fetch_historical_candles(self, instrument_id: int, days: int = 5, is_paise: bool = True) -> list[Candle]:
         """Fetches recent 5-min OHLC candles to warm up EMA 22 & EMA 44."""
         if self.api is None:
             return []
@@ -138,7 +139,8 @@ class SahiBrokerAdapter:
                         break
 
         rows = raw.get("candles", raw.get("data", [])) if isinstance(raw, dict) else (raw or [])
-        candles: list[Candle] = []
+        scale = 100.0 if is_paise else 1.0
+        by_ts: dict[int, Candle] = {}
         for r in rows:
             if isinstance(r, (list, tuple)) and len(r) >= 5:
                 ts_ms = int(r[0])
@@ -154,49 +156,88 @@ class SahiBrokerAdapter:
             else:
                 continue
 
-            # Sahi API returns prices in integer paise (NIFTY ~25,000 INR -> ~2,500,000 paise)
-            scale = 100.0 if c > 100000 else 1.0
-            candles.append(
-                Candle(
-                    timestamp_ms=ts_ms,
-                    open=o / scale,
-                    high=h / scale,
-                    low=l / scale,
-                    close=c / scale,
-                    volume=vol,
-                )
+            if ts_ms <= 0 or min(o, h, l, c) <= 0:
+                continue
+            by_ts[ts_ms] = Candle(
+                timestamp_ms=ts_ms,
+                open=o / scale,
+                high=h / scale,
+                low=l / scale,
+                close=c / scale,
+                volume=vol,
             )
-        candles.sort(key=lambda x: x.timestamp_ms)
-        return candles
+        return [by_ts[ts] for ts in sorted(by_ts)]
+
+    def get_quote_snapshot(self, instrument_id: int) -> dict[str, Optional[float]]:
+        """Fetches LTP and optional bid/ask spread% for an instrument."""
+        if self.api is None:
+            raise RuntimeError("Sahi API is not connected.")
+        resp = self.api.get_quotes(instrument_id) or {}
+        quote = (resp.get("data") or {}).get(str(instrument_id))
+        if not isinstance(quote, dict):
+            raise RuntimeError(f"Missing quote data for instrument {instrument_id}")
+        raw_ltp = quote.get("last_trade_price")
+        ltp = float(raw_ltp) / 100.0 if raw_ltp is not None else 0.0
+        if ltp <= 0:
+            raise RuntimeError(f"Invalid LTP ({raw_ltp}) for instrument {instrument_id}")
+
+        spread_pct: Optional[float] = None
+        depth = quote.get("depth") or {}
+        buys = depth.get("buy") or []
+        sells = depth.get("sell") or []
+        bid_raw = quote.get("best_bid_price") or (buys[0].get("price") if buys and isinstance(buys[0], dict) else None)
+        ask_raw = quote.get("best_ask_price") or (sells[0].get("price") if sells and isinstance(sells[0], dict) else None)
+        if bid_raw and ask_raw:
+            bid = float(bid_raw) / 100.0
+            ask = float(ask_raw) / 100.0
+            if bid > 0 and ask >= bid:
+                mid = (bid + ask) / 2.0
+                spread_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else None
+
+        return {"ltp": ltp, "spread_pct": spread_pct}
 
     def get_ltp(self, instrument_id: int) -> float:
-        quote = self.api.get_quotes(instrument_id)["data"][str(instrument_id)]
-        return float(quote["last_trade_price"]) / 100.0
+        ltp = self.get_quote_snapshot(instrument_id)["ltp"]
+        assert ltp is not None
+        return ltp
 
     def start_tick_stream(self, instrument_ids: list[int], on_tick: Callable[[int, float, int], None]) -> None:
         from sahiapi import SahiFeed
 
         self.feed = SahiFeed(self.api)
+        self._subscribed_ids = set(instrument_ids)
 
         def _cb(data: dict, meta: dict) -> None:
             if meta.get("type") in ("ltp_tick", "quote_tick"):
-                iid = int(data["instrument_id"])
-                ltp = float(data["last_trade_price"]) / 100.0
+                iid_raw = data.get("instrument_id")
+                ltp_raw = data.get("last_trade_price")
+                if iid_raw is None or ltp_raw is None:
+                    return
+                ltp = float(ltp_raw) / 100.0
+                if ltp <= 0:
+                    return
                 ts_ms = int(data.get("timestamp") or time.time() * 1000)
-                on_tick(iid, ltp, ts_ms)
+                on_tick(int(iid_raw), ltp, ts_ms)
 
         self._unified_cb = _cb
-        self.feed.subscribe_ltp(instrument_ids, on_data_received=_cb)
+        self.feed.subscribe_ltp(list(self._subscribed_ids), on_data_received=_cb)
         self.feed.consume()
 
     def subscribe_extra(self, instrument_ids: list[int]) -> None:
         """Adds instruments to the active tick stream without overwriting the unified callback."""
-        if self.feed is None or not instrument_ids:
+        if not instrument_ids:
+            return
+        self._subscribed_ids.update(instrument_ids)
+        if self.feed is None:
             return
         self.feed.subscribe_ltp(instrument_ids, on_data_received=self._unified_cb)
 
     def unsubscribe_extra(self, instrument_ids: list[int]) -> None:
-        if self.feed is None or not instrument_ids:
+        if not instrument_ids:
+            return
+        for iid in instrument_ids:
+            self._subscribed_ids.discard(iid)
+        if self.feed is None:
             return
         try:
             self.feed.unsubscribe(instrument_ids)
@@ -207,9 +248,30 @@ class SahiBrokerAdapter:
         if self.feed is not None:
             try:
                 self.feed.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("stop_stream error: %s", exc)
             self.feed = None
+
+    def get_order_detail_safe(self, order_id: Optional[str]) -> Optional[dict]:
+        if not order_id or self.api is None:
+            return None
+        try:
+            return self.api.get_order_detail(order_id)
+        except Exception as exc:
+            logger.warning("get_order_detail(%s) failed: %s", order_id, exc)
+            return None
+
+    def get_positions_safe(self) -> list[dict]:
+        if self.api is None or not hasattr(self.api, "get_positions"):
+            return []
+        try:
+            res = self.api.get_positions()
+            if isinstance(res, dict):
+                return list(res.get("data", res.get("positions", [])) or [])
+            return list(res or [])
+        except Exception as exc:
+            logger.warning("get_positions failed: %s", exc)
+            return []
 
     def place_market_order(
         self,
@@ -221,7 +283,7 @@ class SahiBrokerAdapter:
     ) -> dict:
         """
         Places live NFO intraday order(s), auto-slicing if qty > freeze_qty,
-        and verifies order status + fill average price via get_order_detail().
+        cancels timed-out non-terminal orders, and verifies terminal fill status.
         """
         from sahiapi import SahiAPI
 
@@ -247,12 +309,18 @@ class SahiBrokerAdapter:
             remaining -= slice_qty
 
         # Verify fills per Sahi docs ("Accepted is not placed: check status")
+        terminal_statuses = ("Completed", "Rejected", "Cancelled")
         filled_qty = 0
         weighted_px_sum = 0.0
         rejections: list[str] = []
         for oid in order_ids:
             detail = self._wait_for_terminal_status(oid)
             status = detail.get("status", "")
+            if status not in terminal_statuses:
+                logger.warning("Order %s still non-terminal (%s); cancelling remainder.", oid, status or "unknown")
+                self.cancel_order_safe(oid)
+                detail = self._wait_for_terminal_status(oid, timeout_sec=2.0) or detail
+                status = detail.get("status", status)
             fq = int(detail.get("filled_qty") or 0)
             avg_px = float(detail.get("avg_price") or 0) / 100.0
             if fq > 0:
@@ -260,6 +328,8 @@ class SahiBrokerAdapter:
                 weighted_px_sum += avg_px * fq
             if status in ("Rejected", "Cancelled"):
                 rejections.append(f"{oid}: {status} ({detail.get('rejection_reason') or 'no reason'})")
+            elif status not in terminal_statuses:
+                rejections.append(f"{oid}: stuck in {status or 'unknown'}")
 
         if filled_qty == 0:
             raise RuntimeError(f"Order {side} {symbol} did not fill: {'; '.join(rejections) or 'unknown status'}")
@@ -269,6 +339,7 @@ class SahiBrokerAdapter:
             "filled_qty": filled_qty,
             "avg_price": round(weighted_px_sum / filled_qty, 2),
             "rejections": rejections,
+            "partial_fill": filled_qty < qty,
         }
 
     def _wait_for_terminal_status(self, order_id: str, timeout_sec: float = 4.0) -> dict:
@@ -313,7 +384,15 @@ class SahiBrokerAdapter:
             price=int(round(limit_rs * 100)),
         )
         ids = res.get("order_ids", [])
-        return ids[0] if ids else None
+        sl_id = ids[0] if ids else None
+        if sl_id:
+            detail = self.get_order_detail_safe(sl_id) or {}
+            status = detail.get("status", "")
+            if status in ("Rejected", "Cancelled"):
+                raise RuntimeError(
+                    f"Catastrophe SL order {sl_id} {status}: {detail.get('rejection_reason') or 'unknown'}"
+                )
+        return sl_id
 
     def cancel_order_safe(self, order_id: Optional[str]) -> None:
         if not order_id or self.api is None:

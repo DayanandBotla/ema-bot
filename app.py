@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import threading
 import time
 from collections import deque
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -17,7 +19,7 @@ from pydantic import BaseModel
 
 from config import BotConfig
 from sahi_client import MarketSimulator, SahiBrokerAdapter
-from strategy import CandleAggregator, EMASniperStrategy, IST
+from strategy import ActivePosition, CandleAggregator, ClosedTrade, EMASniperStrategy, IST
 
 load_dotenv()
 
@@ -31,7 +33,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 
 class BotRuntime:
-    def __init__(self) -> None:
+    def __init__(self, state_path: Optional[Path] = None) -> None:
         self.config = BotConfig(
             sahi_key_id=os.getenv("SAHI_KEY_ID", ""),
             sahi_secret=os.getenv("SAHI_SECRET", ""),
@@ -51,7 +53,71 @@ class BotRuntime:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._watchdog_thread: Optional[threading.Thread] = None
         self._active_contract: Optional[dict] = None
+        self._order_in_flight = False
+        self._last_tick_monotonic = 0.0
+        self._session_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
+        self._state_path = state_path or (BASE_DIR / "bot_state.json")
+        self._load_persisted_state()
+
+    def _save_state(self) -> None:
+        try:
+            with self._lock:
+                payload = {
+                    "date_ist": self._session_date_ist,
+                    "realized_pnl_rs": self.strategy.realized_pnl_rs,
+                    "trade_counter": self.strategy.trade_counter,
+                    "halted_reason": self.strategy.halted_reason,
+                    "active_contract": self._active_contract,
+                    "position": asdict(self.strategy.position) if self.strategy.position else None,
+                    "closed_trades": [asdict(t) for t in self.strategy.closed_trades],
+                }
+            tmp_path = self._state_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp_path.replace(self._state_path)
+        except Exception as exc:
+            logger.warning("Failed to persist state to %s: %s", self._state_path, exc)
+
+    def _load_persisted_state(self) -> None:
+        if not self._state_path.exists():
+            return
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Could not read state file %s: %s", self._state_path, exc)
+            return
+        today = datetime.now(IST).strftime("%Y-%m-%d")
+        if data.get("date_ist") != today:
+            return
+        with self._lock:
+            self._session_date_ist = today
+            self.strategy.realized_pnl_rs = float(data.get("realized_pnl_rs") or 0.0)
+            self.strategy.trade_counter = int(data.get("trade_counter") or 0)
+            self.strategy.halted_reason = data.get("halted_reason")
+            self._active_contract = data.get("active_contract")
+            self.strategy.closed_trades = [
+                ClosedTrade(**row) for row in (data.get("closed_trades") or [])
+            ]
+            pos_data = data.get("position")
+            self.strategy.position = ActivePosition(**pos_data) if pos_data else None
+            if self.strategy.position or self.strategy.closed_trades:
+                self.log_event(
+                    "INFO",
+                    f"Restored today's state: P&L=₹{self.strategy.realized_pnl_rs:+,.2f}, "
+                    f"Trades={len(self.strategy.closed_trades)}, OpenPos={self.strategy.position.symbol if self.strategy.position else 'None'}",
+                )
+
+    def _rollover_session_if_needed(self, now_ist: datetime) -> None:
+        today = now_ist.strftime("%Y-%m-%d")
+        if today == self._session_date_ist:
+            return
+        self._session_date_ist = today
+        self.strategy.realized_pnl_rs = 0.0
+        self.strategy.halted_reason = None
+        self.strategy.closed_trades = []
+        self._save_state()
+        self.log_event("INFO", f"Session rolled over to {today}; daily P&L and halt reset.", now_ist)
 
     def log_event(self, level: str, message: str, ts: Optional[datetime] = None) -> None:
         t = (ts or datetime.now(IST)).strftime("%H:%M:%S")
@@ -84,14 +150,20 @@ class BotRuntime:
                 raise ValueError(" | ".join(errors))
 
             self.strategy = EMASniperStrategy(self.config)
+            self._load_persisted_state()
             self.aggregator = CandleAggregator(self.config.timeframe_min)
             self._stop_event.clear()
+            self._order_in_flight = False
+            self._last_tick_monotonic = time.monotonic()
             self.running = True
             self.status_text = f"RUNNING ({self.config.mode} / {self.config.feed_source})"
 
             target = self._run_simulator_loop if self.config.feed_source == "SIMULATOR" else self._run_sahi_loop
             self._thread = threading.Thread(target=target, daemon=True)
             self._thread.start()
+            if self.config.feed_source == "SAHI":
+                self._watchdog_thread = threading.Thread(target=self._run_feed_watchdog, daemon=True)
+                self._watchdog_thread.start()
             self.log_event(
                 "INFO",
                 f"Bot started | Mode={self.config.mode} | Feed={self.config.feed_source} | "
@@ -113,9 +185,20 @@ class BotRuntime:
         with self._lock:
             if self.strategy.position is None:
                 return None
-            now_ist = datetime.now(IST)
-            trade = self._execute_exit("Manual Emergency Square-Off", now_ist)
-            return trade.to_dict() if trade else None
+            if self._order_in_flight:
+                self.log_event("WARN", "Manual square-off requested while another order is in flight; retrying briefly.")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self.strategy.position is None:
+                    return None
+                if not self._order_in_flight:
+                    now_ist = datetime.now(IST)
+                    trade = self._execute_exit("Manual Emergency Square-Off", now_ist)
+                    return trade.to_dict() if trade else None
+            time.sleep(0.15)
+        self.log_event("ERROR", "Manual square-off timed out waiting for in-flight order.")
+        return None
 
     def _run_simulator_loop(self) -> None:
         try:
@@ -138,47 +221,90 @@ class BotRuntime:
             self.log_event("ERROR", f"Simulator error: {exc}")
             self.stop(f"Error: {exc}")
 
-    def _run_sahi_loop(self) -> None:
-        try:
-            broker = SahiBrokerAdapter(self.config)
-            self.broker = broker
-            profile = broker.connect()
-            self.log_event("INFO", f"Authenticated with Sahi API ({profile.get('name', 'Account')}).")
-
-            assert broker.nifty_instrument_id is not None
-            warmup = broker.fetch_historical_candles(broker.nifty_instrument_id, days=5)
+    def _run_feed_watchdog(self) -> None:
+        while not self._stop_event.wait(5.0):
+            now_ist = datetime.now(IST)
+            hhmm = now_ist.strftime("%H:%M")
+            if not ("09:15" <= hhmm <= "15:30"):
+                continue
             with self._lock:
-                if warmup:
-                    self.strategy.load_history(warmup)
-                    self.last_spot = warmup[-1].close
-                    self.log_event("INFO", f"Loaded {len(warmup)} historical 5-min NIFTY candles from Sahi.")
-                else:
-                    self.log_event(
-                        "WARN",
-                        "0 historical candles returned from Sahi; bot will warm up live (~46 five-min bars) before trading.",
-                    )
+                elapsed = time.monotonic() - self._last_tick_monotonic
+                has_pos = self.strategy.position is not None
+                broker = self.broker
+            if elapsed > 20.0 and broker is not None:
+                self.log_event(
+                    "WARN",
+                    f"Feed stale ({elapsed:.0f}s without ticks{' while holding position' if has_pos else ''}); forcing reconnect.",
+                    now_ist,
+                )
+                broker.stop_stream()
 
-            def on_tick(iid: int, ltp: float, ts_ms: int) -> None:
+    def _run_sahi_loop(self) -> None:
+        backoff = 2.0
+        while not self._stop_event.is_set():
+            try:
+                broker = SahiBrokerAdapter(self.config)
+                self.broker = broker
+                profile = broker.connect()
+                self.log_event("INFO", f"Authenticated with Sahi API ({profile.get('name', 'Account')}).")
+
+                assert broker.nifty_instrument_id is not None
+                warmup = broker.fetch_historical_candles(broker.nifty_instrument_id, days=5)
+                with self._lock:
+                    if warmup:
+                        self.strategy.load_history(warmup)
+                        self.last_spot = warmup[-1].close
+                        self.log_event("INFO", f"Loaded {len(warmup)} historical 5-min NIFTY candles from Sahi.")
+                    else:
+                        self.log_event(
+                            "WARN",
+                            "0 historical candles returned from Sahi; bot will warm up live (~46 five-min bars) before trading.",
+                        )
+                    open_pos = self.strategy.position
+                    if open_pos is not None:
+                        live_positions = broker.get_positions_safe()
+                        self.log_event(
+                            "WARN",
+                            f"Reconciling restored position {open_pos.symbol} against {len(live_positions)} broker position(s).",
+                        )
+
+                def on_tick(iid: int, ltp: float, ts_ms: int) -> None:
+                    if self._stop_event.is_set():
+                        return
+                    with self._lock:
+                        self._last_tick_monotonic = time.monotonic()
+                    now_ist = datetime.fromtimestamp(ts_ms / 1000.0, tz=IST)
+                    if iid == broker.nifty_instrument_id:
+                        self._handle_spot_tick(ltp, ts_ms, now_ist)
+                    elif self.strategy.position and iid == self.strategy.position.instrument_id:
+                        self._handle_option_tick(ltp, now_ist)
+
+                sub_ids = [broker.nifty_instrument_id]
+                with self._lock:
+                    if self.strategy.position is not None:
+                        sub_ids.append(self.strategy.position.instrument_id)
+                self._last_tick_monotonic = time.monotonic()
+                backoff = 2.0
+                broker.start_tick_stream(sub_ids, on_tick)
+                if not self._stop_event.is_set():
+                    self.log_event("WARN", "Sahi tick stream ended unexpectedly; reconnecting...")
+            except Exception as exc:
+                self.log_event("ERROR", f"Sahi feed error: {exc}")
                 if self._stop_event.is_set():
-                    return
-                now_ist = datetime.fromtimestamp(ts_ms / 1000.0, tz=IST)
-                if iid == broker.nifty_instrument_id:
-                    self._handle_spot_tick(ltp, ts_ms, now_ist)
-                elif self.strategy.position and iid == self.strategy.position.instrument_id:
-                    self._handle_option_tick(ltp, now_ist)
-
-            broker.start_tick_stream([broker.nifty_instrument_id], on_tick)
-        except Exception as exc:
-            self.log_event("ERROR", f"Sahi feed error: {exc}")
-            self.stop(f"Feed error: {exc}")
+                    break
+            if self._stop_event.wait(backoff):
+                break
+            backoff = min(30.0, backoff * 2.0)
 
     def _handle_spot_tick(self, spot: float, ts_ms: int, now_ist: datetime) -> None:
         with self._lock:
+            self._rollover_session_if_needed(now_ist)
             self.last_spot = spot
             self.last_tick_time = now_ist.strftime("%H:%M:%S")
 
             if self.strategy.position is not None and now_ist.strftime("%H:%M") >= self.config.square_off_ist:
-                self._execute_exit(f"Auto Square-Off ({self.config.square_off_ist} IST)", now_ist)
+                if not self._order_in_flight:
+                    self._execute_exit(f"Auto Square-Off ({self.config.square_off_ist} IST)", now_ist)
                 return
 
             if self.config.feed_source == "SIMULATOR" and self.strategy.position is not None:
@@ -194,14 +320,14 @@ class BotRuntime:
             exit_reason = outcome["exit_reason"]
             decision = outcome["entry_decision"]
 
-            if exit_reason and self.strategy.position is not None:
+            if exit_reason and self.strategy.position is not None and not self._order_in_flight:
                 self._execute_exit(exit_reason, now_ist)
                 if self.strategy.halted_reason:
                     self.stop(self.strategy.halted_reason)
 
             if decision.action == "REJECTED":
                 self.log_event("WARN", decision.reason, now_ist)
-            elif decision.action in ("BUY_CE", "BUY_PE") and self.strategy.position is None:
+            elif decision.action in ("BUY_CE", "BUY_PE") and self.strategy.position is None and not self._order_in_flight:
                 allowed, why = self.strategy.can_enter_new_trade(now_ist)
                 if not allowed:
                     self.log_event("WARN", f"Signal skipped ({decision.action}): {why}", now_ist)
@@ -211,7 +337,7 @@ class BotRuntime:
     def _handle_option_tick(self, option_price: float, now_ist: datetime) -> None:
         with self._lock:
             exit_reason = self.strategy.on_option_tick(option_price)
-            if exit_reason:
+            if exit_reason and not self._order_in_flight:
                 self._execute_exit(exit_reason, now_ist)
                 if self.strategy.halted_reason:
                     self.stop(self.strategy.halted_reason)
@@ -220,35 +346,67 @@ class BotRuntime:
         spot = signal_candle.close
         atm_strike = self.strategy.compute_atm_strike(spot)
 
-        if self.config.feed_source == "SAHI" and self.broker is not None:
-            try:
-                contract = self.broker.find_atm_option(spot, option_type, now_ist)
-                opt_ltp = self.broker.get_ltp(contract["id"])
-                lot_size = contract["lot_size"]
+        with self._lock:
+            if self._order_in_flight or self.strategy.position is not None:
+                return
+            if self.config.feed_source != "SAHI" or self.broker is None:
+                lot_size = self.config.default_lot_size
+                opt_ltp = 165.0
                 lots = self.strategy.compute_lots(opt_ltp, lot_size)
                 qty = lots * lot_size
-                order_id = None
-                cat_sl_id = None
-                fill_price = opt_ltp
+                symbol = f"NIFTY_WK_{atm_strike}{option_type}"
+                self._active_contract = {"symbol": symbol, "freeze_quantity": 1800}
+                pos = self.strategy.open_position(
+                    option_type=option_type,
+                    symbol=symbol,
+                    instrument_id=999000 + atm_strike,
+                    strike=atm_strike,
+                    qty=qty,
+                    lots=lots,
+                    entry_option_price=opt_ltp,
+                    signal_candle=signal_candle,
+                    quality_score=quality_score,
+                    now_ist=now_ist,
+                )
+                self._save_state()
+                self.log_event(
+                    "TRADE",
+                    f"[{self.config.mode}] BUY {pos.symbol} | Qty={pos.qty} ({pos.lots}L) @ ₹{pos.entry_option_price:.2f} | "
+                    f"5m Close SL={pos.sl_spot_level:.1f} | Quality={pos.quality_score}/100",
+                    now_ist,
+                )
+                return
 
-                if self.config.mode == "LIVE":
-                    fill = self.broker.place_market_order(
-                        symbol=contract["symbol"],
-                        side="BUY",
-                        qty=qty,
-                        freeze_qty=contract["freeze_quantity"],
-                    )
-                    order_id = fill["order_ids"][0] if fill["order_ids"] else None
-                    qty = fill["filled_qty"]
-                    fill_price = fill["avg_price"] or opt_ltp
-                    cat_sl_id = self.broker.place_catastrophe_sl(
-                        symbol=contract["symbol"],
-                        qty=qty,
-                        entry_price_rs=fill_price,
-                        sl_pct=self.config.broker_catastrophe_sl_pct,
-                        tick_size=contract["tick_size"],
-                    )
+            self._order_in_flight = True
+            broker = self.broker
+            is_live = self.config.mode == "LIVE"
+            cat_sl_pct = self.config.broker_catastrophe_sl_pct
 
+        try:
+            contract = broker.find_atm_option(spot, option_type, now_ist)
+            quote = broker.get_quote_snapshot(contract["id"])
+            opt_ltp = float(quote["ltp"])
+            lot_size = contract["lot_size"]
+            lots = self.strategy.compute_lots(opt_ltp, lot_size)
+            qty = lots * lot_size
+            order_id = None
+            cat_sl_id = None
+            fill_price = opt_ltp
+
+            if is_live:
+                fill = broker.place_market_order(
+                    symbol=contract["symbol"],
+                    side="BUY",
+                    qty=qty,
+                    freeze_qty=contract["freeze_quantity"],
+                )
+                order_id = fill["order_ids"][0] if fill["order_ids"] else None
+                qty = fill["filled_qty"]
+                fill_price = fill["avg_price"] or opt_ltp
+                if fill.get("partial_fill"):
+                    self.log_event("WARN", f"Partial BUY fill on {contract['symbol']}: filled {qty} qty.", now_ist)
+
+            with self._lock:
                 self._active_contract = contract
                 pos = self.strategy.open_position(
                     option_type=option_type,
@@ -263,68 +421,110 @@ class BotRuntime:
                     now_ist=now_ist,
                     broker_order_id=order_id,
                 )
-                pos.catastrophe_sl_order_id = cat_sl_id
-                self.broker.subscribe_extra([contract["id"]])
-            except Exception as exc:
-                self.log_event("ERROR", f"Entry failed for {option_type}: {exc}", now_ist)
-                return
-        else:
-            lot_size = self.config.default_lot_size
-            opt_ltp = 165.0
-            lots = self.strategy.compute_lots(opt_ltp, lot_size)
-            qty = lots * lot_size
-            symbol = f"NIFTY_WK_{atm_strike}{option_type}"
-            self._active_contract = {"symbol": symbol, "freeze_quantity": 1800}
-            pos = self.strategy.open_position(
-                option_type=option_type,
-                symbol=symbol,
-                instrument_id=999000 + atm_strike,
-                strike=atm_strike,
-                qty=qty,
-                lots=lots,
-                entry_option_price=opt_ltp,
-                signal_candle=signal_candle,
-                quality_score=quality_score,
-                now_ist=now_ist,
-            )
+                self._save_state()
 
-        self.log_event(
-            "TRADE",
-            f"[{self.config.mode}] BUY {pos.symbol} | Qty={pos.qty} ({pos.lots}L) @ ₹{pos.entry_option_price:.2f} | "
-            f"5m Close SL={pos.sl_spot_level:.1f} | Quality={pos.quality_score}/100",
-            now_ist,
-        )
+            if is_live:
+                try:
+                    cat_sl_id = broker.place_catastrophe_sl(
+                        symbol=contract["symbol"],
+                        qty=qty,
+                        entry_price_rs=fill_price,
+                        sl_pct=cat_sl_pct,
+                        tick_size=contract["tick_size"],
+                    )
+                    with self._lock:
+                        if self.strategy.position is pos:
+                            pos.catastrophe_sl_order_id = cat_sl_id
+                            self._save_state()
+                except Exception as sl_exc:
+                    self.log_event(
+                        "ERROR",
+                        f"Catastrophe SL placement failed for {contract['symbol']} (position still open!): {sl_exc}",
+                        now_ist,
+                    )
+
+            broker.subscribe_extra([contract["id"]])
+            self.log_event(
+                "TRADE",
+                f"[{self.config.mode}] BUY {pos.symbol} | Qty={pos.qty} ({pos.lots}L) @ ₹{pos.entry_option_price:.2f} | "
+                f"5m Close SL={pos.sl_spot_level:.1f} | Quality={pos.quality_score}/100",
+                now_ist,
+            )
+        except Exception as exc:
+            self.log_event("ERROR", f"Entry failed for {option_type}: {exc}", now_ist)
+        finally:
+            with self._lock:
+                self._order_in_flight = False
 
     def _execute_exit(self, reason: str, now_ist: datetime) -> Any:
-        pos = self.strategy.position
-        if pos is None:
-            return None
+        with self._lock:
+            pos = self.strategy.position
+            if pos is None or self._order_in_flight:
+                return None
+            exit_price = pos.current_option_price
+            if self.config.feed_source != "SAHI" or self.broker is None:
+                trade = self.strategy.close_position(exit_price, reason, now_ist)
+                self._save_state()
+                if trade:
+                    self.log_event(
+                        "TRADE",
+                        f"[{self.config.mode}] EXIT {trade.symbol} @ ₹{trade.exit_price:.2f} | "
+                        f"P&L=₹{trade.pnl_rs:+,.2f} | {reason}",
+                        now_ist,
+                    )
+                return trade
 
-        exit_price = pos.current_option_price
-        if self.config.feed_source == "SAHI" and self.broker is not None:
-            if self.config.mode == "LIVE":
-                self.broker.cancel_order_safe(pos.catastrophe_sl_order_id)
-                freeze_qty = (self._active_contract or {}).get("freeze_quantity", 1800)
-                try:
-                    fill = self.broker.place_market_order(
+            self._order_in_flight = True
+            broker = self.broker
+            is_live = self.config.mode == "LIVE"
+            freeze_qty = (self._active_contract or {}).get("freeze_quantity", 1800)
+
+        try:
+            if is_live:
+                sl_already_filled = False
+                if pos.catastrophe_sl_order_id:
+                    sl_detail = broker.get_order_detail_safe(pos.catastrophe_sl_order_id) or {}
+                    if sl_detail.get("status") == "Completed":
+                        sl_already_filled = True
+                        sl_avg = float(sl_detail.get("avg_price") or 0) / 100.0
+                        if sl_avg > 0:
+                            exit_price = sl_avg
+                        reason = f"{reason} (Catastrophe SL already filled)"
+                    else:
+                        broker.cancel_order_safe(pos.catastrophe_sl_order_id)
+                        sl_after = broker.get_order_detail_safe(pos.catastrophe_sl_order_id) or {}
+                        if sl_after.get("status") == "Completed":
+                            sl_already_filled = True
+                            sl_avg = float(sl_after.get("avg_price") or 0) / 100.0
+                            if sl_avg > 0:
+                                exit_price = sl_avg
+                            reason = f"{reason} (Catastrophe SL filled during cancel)"
+
+                if not sl_already_filled:
+                    fill = broker.place_market_order(
                         symbol=pos.symbol, side="SELL", qty=pos.qty, freeze_qty=freeze_qty
                     )
                     if fill["avg_price"] > 0:
                         exit_price = fill["avg_price"]
-                except Exception as exc:
-                    self.log_event("ERROR", f"LIVE EXIT ORDER FAILED ({pos.symbol}): {exc}", now_ist)
-                    return None
-            self.broker.unsubscribe_extra([pos.instrument_id])
 
-        trade = self.strategy.close_position(exit_price, reason, now_ist)
-        if trade:
-            self.log_event(
-                "TRADE",
-                f"[{self.config.mode}] EXIT {trade.symbol} @ ₹{trade.exit_price:.2f} | "
-                f"P&L=₹{trade.pnl_rs:+,.2f} | {reason}",
-                now_ist,
-            )
-        return trade
+            broker.unsubscribe_extra([pos.instrument_id])
+            with self._lock:
+                trade = self.strategy.close_position(exit_price, reason, now_ist)
+                self._save_state()
+            if trade:
+                self.log_event(
+                    "TRADE",
+                    f"[{self.config.mode}] EXIT {trade.symbol} @ ₹{trade.exit_price:.2f} | "
+                    f"P&L=₹{trade.pnl_rs:+,.2f} | {reason}",
+                    now_ist,
+                )
+            return trade
+        except Exception as exc:
+            self.log_event("ERROR", f"LIVE EXIT ORDER FAILED ({pos.symbol}): {exc}", now_ist)
+            return None
+        finally:
+            with self._lock:
+                self._order_in_flight = False
 
     def snapshot(self) -> dict:
         with self._lock:

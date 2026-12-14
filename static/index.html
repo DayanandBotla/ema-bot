@@ -730,11 +730,35 @@
       drawChart(state.chart_bars, state.position);
     }
 
+    let wsStopped = false;
+    let wsDelay = 1500;
+    function showSignInAgain(status) {
+      wsStopped = true;
+      const msg = status === 429
+        ? "Too many failed sign-ins from this network. Wait 5 minutes, then reload this page."
+        : "Your session is no longer signed in (password changed or wrong). Reload this page to sign in again.";
+      showError(msg);
+    }
     function connectWS() {
+      if (wsStopped) return;
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      let opened = false;
+      ws.onopen = () => { opened = true; wsDelay = 1500; };
       ws.onmessage = (ev) => render(JSON.parse(ev.data));
-      ws.onclose = () => setTimeout(connectWS, 1500);
+      ws.onclose = async (ev) => {
+        if (ev.code === 1008) { showSignInAgain(401); return; }
+        if (!opened) {
+          // The handshake was refused: ask the server why before retrying, and stop on auth errors
+          // so a stale tab does not hammer the login with old credentials.
+          try {
+            const res = await fetch("/api/state", { cache: "no-store" });
+            if ([401, 403, 429].includes(res.status)) { showSignInAgain(res.status); return; }
+          } catch (e) { /* network down: keep retrying */ }
+        }
+        wsDelay = Math.min(30000, wsDelay * (opened ? 1 : 2));
+        setTimeout(connectWS, wsDelay);
+      };
     }
     syncPreview();
     connectWS();

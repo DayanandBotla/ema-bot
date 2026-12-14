@@ -9,16 +9,22 @@ Dashboard access control.
   on the same host cannot expose an unauthenticated dashboard.
 - State-changing POSTs must carry `X-Requested-With: ema-dashboard` (a cross-site form or
   image cannot set it), which blocks CSRF against the logged-in browser.
-- Repeated failed logins from one client are locked out for a while (HTTP 429).
+- Failed logins are counted per client as DISTINCT wrong credentials within a 5-minute window
+  (a stale browser tab retrying the same old password counts once, and does not extend the
+  window). 10 distinct wrong credentials lock the client out until the window expires. While
+  locked, every request gets 429, correct credentials included, so the lock cannot be used to
+  tell a right guess from a wrong one.
 """
 from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import os
 import secrets
 import time
-from collections import defaultdict, deque
+from collections import defaultdict
 from typing import Any, Optional
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
@@ -69,7 +75,9 @@ def check_bind_allowed(host: str) -> None:
 class DashboardAuthMiddleware:
     def __init__(self, app: Any):
         self.app = app
-        self._failures: dict[str, deque] = defaultdict(deque)
+        # client -> {hmac(credential): first-seen monotonic time}
+        self._failures: dict[str, dict[str, float]] = defaultdict(dict)
+        self._hash_key = secrets.token_bytes(32)  # per-process; raw credentials are never stored
 
     def _client_key(self, scope: dict, headers: dict[bytes, bytes]) -> str:
         fwd = headers.get(b"x-forwarded-for") or headers.get(b"x-real-ip")
@@ -78,12 +86,20 @@ class DashboardAuthMiddleware:
         client = scope.get("client")
         return client[0] if client else "unknown"
 
-    def _locked(self, key: str) -> bool:
-        q = self._failures[key]
+    def _prune(self, key: str) -> dict[str, float]:
+        seen = self._failures[key]
         now = time.monotonic()
-        while q and now - q[0] > FAILURE_WINDOW_SEC:
-            q.popleft()
-        return len(q) >= MAX_FAILURES
+        for h in [h for h, t in seen.items() if now - t > FAILURE_WINDOW_SEC]:
+            del seen[h]
+        return seen
+
+    def _locked(self, key: str) -> bool:
+        return len(self._prune(key)) >= MAX_FAILURES
+
+    def _record_failure(self, key: str, raw_auth: bytes) -> None:
+        digest = hmac.new(self._hash_key, raw_auth, hashlib.sha256).hexdigest()
+        # setdefault: a repeat of the same wrong credential neither counts again nor refreshes its time
+        self._prune(key).setdefault(digest, time.monotonic())
 
     def _authorized(self, headers: dict[bytes, bytes], creds: tuple[str, str]) -> bool:
         raw = headers.get(b"authorization", b"")
@@ -135,7 +151,7 @@ class DashboardAuthMiddleware:
                 return
             if not self._authorized(headers, creds):
                 if b"authorization" in headers:
-                    self._failures[key].append(time.monotonic())
+                    self._record_failure(key, headers[b"authorization"])
                 await self._deny(scope, send, 401, "Authentication required.", challenge=True)
                 return
             self._failures.pop(key, None)

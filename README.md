@@ -24,7 +24,7 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
 - Every page, API endpoint and the websocket require HTTP Basic auth from `DASHBOARD_USER` / `DASHBOARD_PASSWORD` (12+ characters by default; `DASHBOARD_MIN_PASSWORD_LENGTH` can lower it, never below 8). Without them, only direct `127.0.0.1` requests are served; requests arriving through a reverse proxy are refused.
 - `python app.py` refuses to bind a non-loopback `HOST` without credentials.
 - POSTs (Start, Stop, Square-off, settings) need the `X-Requested-With: ema-dashboard` header (the dashboard sends it), which blocks cross-site request forgery.
-- 10 failed logins from one client within 5 minutes lock it out for the rest of that window.
+- 10 *distinct* wrong passwords from one client within 5 minutes lock it out until that window expires (a stale tab retrying an old password counts once). While locked, the correct password is refused too, so the lock cannot confirm a guess. After a password change the dashboard stops reconnecting and asks you to reload and sign in again.
 - LIVE mode is refused unless the server has `ALLOW_LIVE_TRADING=true`.
 - Serve it publicly only behind HTTPS (e.g. nginx or Caddy with a certificate); Basic auth over plain HTTP exposes the password.
 

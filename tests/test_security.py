@@ -66,12 +66,46 @@ class TestDashboardAuth(unittest.TestCase):
                 # a reverse proxy on the same box forwards a remote client: still refused
                 self.assertEqual(c.get("/api/state", headers={"X-Forwarded-For": "198.51.100.7"}).status_code, 403)
 
-    def test_repeated_failures_are_locked_out(self):
+    def test_distinct_wrong_guesses_lock_out_even_the_right_password(self):
         with patch.dict(os.environ, CREDS), TestClient(app, client=("203.0.113.77", 4000)) as c:
-            for _ in range(10):
-                c.get("/api/state", headers=basic("daya", "guess-guess-guess"))
-            r = c.get("/api/state", headers=basic("daya", CREDS["DASHBOARD_PASSWORD"]))
-            self.assertEqual(r.status_code, 429)
+            for i in range(10):
+                c.get("/api/state", headers=basic("daya", f"guess-number-{i}"))
+            # locked: right and wrong credentials get the same answer (no correctness oracle)
+            self.assertEqual(c.get("/api/state", headers=basic("daya", CREDS["DASHBOARD_PASSWORD"])).status_code, 429)
+            self.assertEqual(c.get("/api/state", headers=basic("daya", "guess-number-99")).status_code, 429)
+            # other clients are unaffected
+        with patch.dict(os.environ, CREDS), TestClient(app, client=("203.0.113.78", 4000)) as c2:
+            self.assertEqual(c2.get("/api/state", headers=basic("daya", CREDS["DASHBOARD_PASSWORD"])).status_code, 200)
+
+    def test_stale_tab_repeating_old_password_never_locks_out(self):
+        old = basic("daya", "the-old-password-1")
+        with patch.dict(os.environ, CREDS), TestClient(app, client=("203.0.113.79", 4000)) as c:
+            for _ in range(50):  # stale tab: /ws retries and /api/state probes with the same old creds
+                self.assertEqual(c.get("/api/state", headers=old).status_code, 401)
+                with self.assertRaises(WebSocketDisconnect):
+                    with c.websocket_connect("/ws", headers=old) as ws:
+                        ws.receive_json()
+            self.assertEqual(c.get("/api/state", headers=basic("daya", CREDS["DASHBOARD_PASSWORD"])).status_code, 200)
+
+    def test_lock_expires_and_repeats_do_not_extend_it(self):
+        import security
+        mw = security.DashboardAuthMiddleware(app=None)
+        clock = [1000.0]
+        with patch.object(security.time, "monotonic", lambda: clock[0]):
+            for i in range(10):
+                mw._record_failure("ip", f"Basic g{i}".encode())
+            self.assertTrue(mw._locked("ip"))
+            clock[0] += 200
+            mw._record_failure("ip", b"Basic g3")  # repeat: must not refresh its timestamp
+            clock[0] += 101  # 301 s after the first failures
+            self.assertFalse(mw._locked("ip"))
+
+    def test_frontend_stops_reconnecting_on_auth_errors(self):
+        from pathlib import Path
+        html = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text()
+        self.assertIn("showSignInAgain", html)
+        self.assertIn("[401, 403, 429].includes(res.status)", html)
+        self.assertIn("if (wsStopped) return;", html)
 
     def test_bind_guard(self):
         with patch.dict(os.environ, NO_CREDS):

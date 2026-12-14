@@ -70,6 +70,7 @@ class SignalDecision:
     candle: Candle
     checks: list[QualityCheck] = field(default_factory=list)
     reason: str = ""
+    features: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -161,9 +162,11 @@ class ClosedTrade:
     pnl_rs: float
     exit_reason: str
     quality_score: int
+    date_ist: str = ""
 
     def to_dict(self) -> dict:
         return {
+            "date_ist": self.date_ist,
             "trade_id": self.trade_id,
             "option_type": self.option_type,
             "symbol": self.symbol,
@@ -792,6 +795,7 @@ class EMASniperStrategy:
             pnl_rs=pnl,
             exit_reason=exit_reason,
             quality_score=pos.quality_score,
+            date_ist=now_ist.strftime("%Y-%m-%d"),
         )
         self.closed_trades.append(trade)
         self.position = None

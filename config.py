@@ -77,6 +77,9 @@ class BotConfig:
     # PAPER fills: buy at ask / sell at bid when the quote has them, else LTP -/+ this many option points
     paper_slippage_pts: float = 0.5
 
+    # Durable journals (trades.jsonl / trades.csv / decisions.jsonl); relative paths are under the app folder
+    journal_dir: str = "logs"
+
     # Intraday session timing (IST)
     entry_start_ist: str = "09:20"
     entry_end_ist: str = "14:45"

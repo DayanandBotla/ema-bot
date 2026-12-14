@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from config import BotConfig
 from costs import rates_from_config, round_trip_charges
+from journal import Journal
 from sahi_client import DEFAULT_NIFTY_FREEZE_QTY, MarketSimulator, SahiBrokerAdapter
 from strategy import ActivePosition, CandleAggregator, ClosedTrade, EMASniperStrategy, IST
 
@@ -76,6 +77,8 @@ class BotRuntime:
         self._pending_exit_attempts = 0
         self._pending_exit_next_try = 0.0
         self._last_closed_context: dict = {}
+        self._journal_obj: Optional[Journal] = None
+        self._entry_features: dict = {}
         self._session_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
         self._state_path = state_path or (BASE_DIR / "bot_state.json")
         self._load_persisted_state()
@@ -432,9 +435,33 @@ class BotRuntime:
                     self.strategy.halted_reason = f"Untracked broker NIFTY position(s) {syms}; entries halted."
                 self.log_event("ERROR", self.strategy.halted_reason, now_ist)
 
+    def _journal(self) -> Journal:
+        path = Path(os.getenv("EMA_BOT_JOURNAL_DIR") or self.config.journal_dir)
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        if self._journal_obj is None or self._journal_obj.directory != path:
+            self._journal_obj = Journal(path)
+        return self._journal_obj
+
     def _journal_trade(self, trade: ClosedTrade) -> None:
-        """Hook for the durable trade journal (no-op until the journal is wired in)."""
-        return None
+        record = trade.to_dict()
+        record.update({"mode": self.config.mode, "feed": self.config.feed_source})
+        record["context"] = dict(self._last_closed_context)
+        self._journal().record_trade(record)
+
+    def _journal_decision(self, decision: Any, candle: Any, now_ist: datetime, outcome: str) -> None:
+        record = {
+            "date_ist": now_ist.strftime("%Y-%m-%d"),
+            "decided_at_ist": now_ist.strftime("%H:%M:%S"),
+            "mode": self.config.mode,
+            "feed": self.config.feed_source,
+            "bar_ts_ms": candle.timestamp_ms,
+            "bar": candle.to_dict(),
+            "outcome": outcome,
+        }
+        record.update(decision.to_dict())
+        record["features"] = decision.features
+        self._journal().record_decision(record)
 
     def _handle_spot_tick(self, spot: float, ts_ms: int, now_ist: datetime) -> None:
         with self._lock:
@@ -480,12 +507,28 @@ class BotRuntime:
 
         if decision.action == "REJECTED":
             self.log_event("WARN", decision.reason, now_ist)
-        elif decision.action in ("BUY_CE", "BUY_PE") and self.strategy.position is None and not self._order_in_flight:
+            self._journal_decision(decision, closed, now_ist, "REJECTED")
+        elif decision.action in ("BUY_CE", "BUY_PE"):
+            if self.strategy.position is not None or self._order_in_flight:
+                self._journal_decision(decision, closed, now_ist, "SKIPPED: position already open")
+                return
             allowed, why = self.strategy.can_enter_new_trade(now_ist)
             if not allowed:
                 self.log_event("WARN", f"Signal skipped ({decision.action}): {why}", now_ist)
+                self._journal_decision(decision, closed, now_ist, f"SKIPPED: {why}")
+                return
+            before = self.strategy.trade_counter
+            marker = self.events[0] if self.events else None
+            self._entry_features = {"decision_features": decision.features,
+                                    "checks": [c.__dict__ for c in decision.checks]}
+            self._execute_entry(decision.direction, closed, decision.quality_score, now_ist)
+            self._entry_features = {}
+            if self.strategy.trade_counter > before and self.strategy.position is not None:
+                self._journal_decision(decision, closed, now_ist, f"TAKEN: trade {self.strategy.position.trade_id}")
             else:
-                self._execute_entry(decision.direction, closed, decision.quality_score, now_ist)
+                latest = self.events[0] if self.events else None
+                why_not = latest["message"] if latest is not None and latest is not marker else "entry not completed"
+                self._journal_decision(decision, closed, now_ist, f"SKIPPED: {why_not}")
 
     def _handle_option_tick(self, option_price: float, now_ist: datetime) -> None:
         with self._lock:
@@ -778,6 +821,7 @@ class BotRuntime:
     ) -> None:
         """Records quotes vs fill (for slippage measurement) and the estimated round-trip cost."""
         ltp = quote.get("ltp")
+        pos.context.update(self._entry_features)
         pos.context.update({
             "date_ist": now_ist.strftime("%Y-%m-%d"),
             "mode": self.config.mode,

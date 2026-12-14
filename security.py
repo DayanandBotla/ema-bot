@@ -27,7 +27,19 @@ CSRF_HEADER = b"x-requested-with"
 CSRF_VALUE = b"ema-dashboard"
 MAX_FAILURES = 10
 FAILURE_WINDOW_SEC = 300.0
-MIN_PASSWORD_LEN = 12
+MIN_PASSWORD_LEN = 12          # default; override with DASHBOARD_MIN_PASSWORD_LENGTH
+MIN_PASSWORD_LEN_FLOOR = 8     # the override can never go below this
+
+
+def min_password_length() -> int:
+    raw = os.getenv("DASHBOARD_MIN_PASSWORD_LENGTH", "").strip()
+    if not raw:
+        return MIN_PASSWORD_LEN
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit("DASHBOARD_MIN_PASSWORD_LENGTH must be a whole number.")
+    return max(MIN_PASSWORD_LEN_FLOOR, value)
 
 
 def dashboard_credentials() -> Optional[tuple[str, str]]:
@@ -41,16 +53,17 @@ def dashboard_credentials() -> Optional[tuple[str, str]]:
 def check_bind_allowed(host: str) -> None:
     """Refuse to serve on a non-loopback address unless strong dashboard credentials are set."""
     creds = dashboard_credentials()
+    min_len = min_password_length()
     if host.strip().lower() in LOOPBACK_HOSTS:
-        if creds and len(creds[1]) < MIN_PASSWORD_LEN:
-            raise SystemExit(f"DASHBOARD_PASSWORD must be at least {MIN_PASSWORD_LEN} characters.")
+        if creds and len(creds[1]) < min_len:
+            raise SystemExit(f"DASHBOARD_PASSWORD must be at least {min_len} characters.")
         return
     if creds is None:
         raise SystemExit(
             f"Refusing to bind {host}: set DASHBOARD_USER and DASHBOARD_PASSWORD before exposing the dashboard."
         )
-    if len(creds[1]) < MIN_PASSWORD_LEN:
-        raise SystemExit(f"DASHBOARD_PASSWORD must be at least {MIN_PASSWORD_LEN} characters.")
+    if len(creds[1]) < min_len:
+        raise SystemExit(f"DASHBOARD_PASSWORD must be at least {min_len} characters.")
 
 
 class DashboardAuthMiddleware:

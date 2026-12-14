@@ -21,7 +21,7 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
 - P&L (PAPER and LIVE) is net of itemised charges (`costs.py`; STT 0.15% on sold premium since 1 Apr 2026). PAPER buys at the ask and sells at the bid.
 
 ## Dashboard security (required before exposing it)
-- Every page, API endpoint and the websocket require HTTP Basic auth from `DASHBOARD_USER` / `DASHBOARD_PASSWORD` (12+ characters). Without them, only direct `127.0.0.1` requests are served; requests arriving through a reverse proxy are refused.
+- Every page, API endpoint and the websocket require HTTP Basic auth from `DASHBOARD_USER` / `DASHBOARD_PASSWORD` (12+ characters by default; `DASHBOARD_MIN_PASSWORD_LENGTH` can lower it, never below 8). Without them, only direct `127.0.0.1` requests are served; requests arriving through a reverse proxy are refused.
 - `python app.py` refuses to bind a non-loopback `HOST` without credentials.
 - POSTs (Start, Stop, Square-off, settings) need the `X-Requested-With: ema-dashboard` header (the dashboard sends it), which blocks cross-site request forgery.
 - 10 failed logins from one client within 5 minutes lock it out for the rest of that window.

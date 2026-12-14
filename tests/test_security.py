@@ -87,3 +87,20 @@ class TestDashboardAuth(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMinPasswordLength(unittest.TestCase):
+    def test_configurable_minimum_with_hard_floor_of_8(self):
+        ten = {"DASHBOARD_USER": "u", "DASHBOARD_PASSWORD": "abcdefghij"}
+        with patch.dict(os.environ, {**ten, "DASHBOARD_MIN_PASSWORD_LENGTH": ""}):
+            with self.assertRaises(SystemExit):
+                check_bind_allowed("0.0.0.0")  # default 12
+        with patch.dict(os.environ, {**ten, "DASHBOARD_MIN_PASSWORD_LENGTH": "10"}):
+            check_bind_allowed("0.0.0.0")
+        seven = {"DASHBOARD_USER": "u", "DASHBOARD_PASSWORD": "abcdefg", "DASHBOARD_MIN_PASSWORD_LENGTH": "4"}
+        with patch.dict(os.environ, seven):
+            with self.assertRaises(SystemExit):
+                check_bind_allowed("0.0.0.0")  # floor 8 wins over 4
+        with patch.dict(os.environ, {**ten, "DASHBOARD_MIN_PASSWORD_LENGTH": "abc"}):
+            with self.assertRaises(SystemExit):
+                check_bind_allowed("0.0.0.0")

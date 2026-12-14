@@ -432,6 +432,7 @@ def main() -> None:
     p.add_argument("--split-date", help="YYYY-MM-DD: in-sample before, out-of-sample from this date.")
     p.add_argument("--folds", type=int, default=0, help="Chronological walk-forward periods to report.")
     p.add_argument("--trades-out", help="Write per-trade CSV here.")
+    p.add_argument("--trades-jsonl-out", help="Write per-trade JSONL with signal features (for analyze_journal.py).")
     p.add_argument("--decisions-out", help="Write per-crossover JSONL here (shadow filter analysis).")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="Override any BotConfig field, e.g. --set enable_extension_filter=true")
@@ -491,6 +492,10 @@ def main() -> None:
             w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
             w.writeheader()
             w.writerows(trades)
+    if args.trades_jsonl_out:
+        with open(args.trades_jsonl_out, "w", encoding="utf-8") as f:
+            for t in trades:
+                f.write(json.dumps(t, default=str) + "\n")
     if args.decisions_out:
         with open(args.decisions_out, "w", encoding="utf-8") as f:
             for rec in decisions:

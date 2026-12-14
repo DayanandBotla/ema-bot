@@ -56,3 +56,26 @@ class TestJournal(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAnalyzer(unittest.TestCase):
+    def test_shadow_split_reads_live_and_backtest_records(self):
+        import io
+        import sys
+        import analyze_journal as aj
+        live = {"date_ist": "2026-12-11", "pnl_rs": -100.0, "mode": "PAPER",
+                "context": {"entry_slippage_vs_ltp": 0.2,
+                            "decision_features": {"shadow_filters": {"late_entry": {"would_block": True}}}}}
+        bt = {"date_ist": "2026-12-12", "pnl_rs": 300.0,
+              "signal_features": {"shadow_filters": {"late_entry": {"would_block": False}}}}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "t.jsonl"
+            path.write_text(json.dumps(live) + "\n" + json.dumps(bt) + "\n")
+            trades = aj.load_trades(path, None, None)
+            self.assertEqual(len(trades), 2)
+            self.assertTrue(aj.shadow_of(trades[0])["late_entry"]["would_block"])
+            out = io.StringIO()
+            with patch.object(sys, "argv", ["x", "--trades", str(path)]), patch("sys.stdout", out):
+                aj.main()
+            self.assertIn("late_entry  (would remove 1 = 50% of trades)", out.getvalue())
+            self.assertIn("too few", out.getvalue())

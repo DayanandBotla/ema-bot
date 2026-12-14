@@ -297,14 +297,14 @@ class EMASniperStrategy:
         self.realized_pnl_rs: float = 0.0
         self.trade_counter: int = 0
         self.day_losses: int = 0
-        self.last_loss_candle_idx: Optional[int] = None
+        self.last_loss_ts_ms: Optional[int] = None
         self.halted_reason: Optional[str] = None
         self.last_decision: Optional[SignalDecision] = None
 
     def reset_daily_state(self) -> None:
         self.realized_pnl_rs = 0.0
         self.day_losses = 0
-        self.last_loss_candle_idx = None
+        self.last_loss_ts_ms = None
         self.halted_reason = None
 
     def load_history(self, candles: list[Candle]) -> None:
@@ -654,8 +654,9 @@ class EMASniperStrategy:
             return False, f"Max trades/day ({self.config.max_trades_per_day}) reached."
         if self.config.max_losses_per_day > 0 and self.day_losses >= self.config.max_losses_per_day:
             return False, f"Max losses/day ({self.config.max_losses_per_day}) reached."
-        if self.config.cooldown_bars_after_loss > 0 and self.last_loss_candle_idx is not None:
-            bars_since = (len(self.candles) - 1) - self.last_loss_candle_idx
+        if self.config.cooldown_bars_after_loss > 0 and self.last_loss_ts_ms is not None and self.candles:
+            bar_ms = max(1, self.config.timeframe_min) * 60_000
+            bars_since = max(0, (self.candles[-1].timestamp_ms - self.last_loss_ts_ms) // bar_ms)
             if bars_since <= self.config.cooldown_bars_after_loss:
                 return (
                     False,
@@ -731,7 +732,9 @@ class EMASniperStrategy:
         if pnl <= 0:
             self.day_losses += 1
             if self.candles:
-                self.last_loss_candle_idx = len(self.candles) - 1
+                self.last_loss_ts_ms = self.candles[-1].timestamp_ms
+            else:
+                self.last_loss_ts_ms = int(now_ist.timestamp() * 1000)
         trade = ClosedTrade(
             trade_id=pos.trade_id,
             option_type=pos.option_type,

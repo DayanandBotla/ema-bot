@@ -182,9 +182,11 @@ class SahiBrokerAdapter:
             raise RuntimeError(f"Invalid LTP ({raw_ltp}) for instrument {instrument_id}")
 
         spread_pct: Optional[float] = None
+        best_buys = quote.get("best_buys") or []
+        best_sells = quote.get("best_sells") or []
         depth = quote.get("depth") or {}
-        buys = depth.get("buy") or []
-        sells = depth.get("sell") or []
+        buys = best_buys or (depth.get("buy") or [])
+        sells = best_sells or (depth.get("sell") or [])
         bid_raw = quote.get("best_bid_price") or (buys[0].get("price") if buys and isinstance(buys[0], dict) else None)
         ask_raw = quote.get("best_ask_price") or (sells[0].get("price") if sells and isinstance(sells[0], dict) else None)
         if bid_raw and ask_raw:
@@ -216,7 +218,8 @@ class SahiBrokerAdapter:
                 ltp = float(ltp_raw) / 100.0
                 if ltp <= 0:
                     return
-                ts_ms = int(data.get("timestamp") or time.time() * 1000)
+                raw_ts = data.get("last_trade_time") or data.get("timestamp")
+                ts_ms = int(raw_ts) if raw_ts else int(time.time() * 1000)
                 on_tick(int(iid_raw), ltp, ts_ms)
 
         self._unified_cb = _cb

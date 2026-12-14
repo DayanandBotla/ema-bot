@@ -69,7 +69,7 @@ class BotRuntime:
                     "realized_pnl_rs": self.strategy.realized_pnl_rs,
                     "trade_counter": self.strategy.trade_counter,
                     "day_losses": self.strategy.day_losses,
-                    "last_loss_candle_idx": self.strategy.last_loss_candle_idx,
+                    "last_loss_ts_ms": self.strategy.last_loss_ts_ms,
                     "halted_reason": self.strategy.halted_reason,
                     "active_contract": self._active_contract,
                     "position": asdict(self.strategy.position) if self.strategy.position else None,
@@ -97,7 +97,7 @@ class BotRuntime:
             self.strategy.realized_pnl_rs = float(data.get("realized_pnl_rs") or 0.0)
             self.strategy.trade_counter = int(data.get("trade_counter") or 0)
             self.strategy.day_losses = int(data.get("day_losses") or 0)
-            self.strategy.last_loss_candle_idx = data.get("last_loss_candle_idx")
+            self.strategy.last_loss_ts_ms = data.get("last_loss_ts_ms")
             self.strategy.halted_reason = data.get("halted_reason")
             self._active_contract = data.get("active_contract")
             self.strategy.closed_trades = [
@@ -234,6 +234,9 @@ class BotRuntime:
                 elapsed = time.monotonic() - self._last_tick_monotonic
                 has_pos = self.strategy.position is not None
                 broker = self.broker
+                flushed = self.aggregator.flush_if_elapsed(int(now_ist.timestamp() * 1000))
+                if flushed is not None:
+                    self._process_closed_candle(flushed, now_ist)
             if elapsed > 20.0 and broker is not None:
                 self.log_event(
                     "WARN",
@@ -301,6 +304,16 @@ class BotRuntime:
 
     def _handle_spot_tick(self, spot: float, ts_ms: int, now_ist: datetime) -> None:
         with self._lock:
+            if self.config.feed_source == "SAHI":
+                today_ist = datetime.now(IST).strftime("%Y-%m-%d")
+                tick_day = now_ist.strftime("%Y-%m-%d")
+                tick_hhmm = now_ist.strftime("%H:%M")
+                # Ignore stale warm-start ticks from prior days and NSE pre-open/post-close ticks
+                if tick_day != today_ist or not ("09:15" <= tick_hhmm < "15:30"):
+                    self.last_spot = spot
+                    self.last_tick_time = now_ist.strftime("%H:%M:%S")
+                    return
+
             self._rollover_session_if_needed(now_ist)
             self.last_spot = spot
             self.last_tick_time = now_ist.strftime("%H:%M:%S")
@@ -318,24 +331,26 @@ class BotRuntime:
             closed = self.aggregator.on_tick(spot, ts_ms)
             if closed is None:
                 return
+            self._process_closed_candle(closed, now_ist)
 
-            outcome = self.strategy.on_candle_close(closed)
-            exit_reason = outcome["exit_reason"]
-            decision = outcome["entry_decision"]
+    def _process_closed_candle(self, closed: Any, now_ist: datetime) -> None:
+        outcome = self.strategy.on_candle_close(closed)
+        exit_reason = outcome["exit_reason"]
+        decision = outcome["entry_decision"]
 
-            if exit_reason and self.strategy.position is not None and not self._order_in_flight:
-                self._execute_exit(exit_reason, now_ist)
-                if self.strategy.halted_reason:
-                    self.stop(self.strategy.halted_reason)
+        if exit_reason and self.strategy.position is not None and not self._order_in_flight:
+            self._execute_exit(exit_reason, now_ist)
+            if self.strategy.halted_reason:
+                self.stop(self.strategy.halted_reason)
 
-            if decision.action == "REJECTED":
-                self.log_event("WARN", decision.reason, now_ist)
-            elif decision.action in ("BUY_CE", "BUY_PE") and self.strategy.position is None and not self._order_in_flight:
-                allowed, why = self.strategy.can_enter_new_trade(now_ist)
-                if not allowed:
-                    self.log_event("WARN", f"Signal skipped ({decision.action}): {why}", now_ist)
-                else:
-                    self._execute_entry(decision.direction, closed, decision.quality_score, now_ist)
+        if decision.action == "REJECTED":
+            self.log_event("WARN", decision.reason, now_ist)
+        elif decision.action in ("BUY_CE", "BUY_PE") and self.strategy.position is None and not self._order_in_flight:
+            allowed, why = self.strategy.can_enter_new_trade(now_ist)
+            if not allowed:
+                self.log_event("WARN", f"Signal skipped ({decision.action}): {why}", now_ist)
+            else:
+                self._execute_entry(decision.direction, closed, decision.quality_score, now_ist)
 
     def _handle_option_tick(self, option_price: float, now_ist: datetime) -> None:
         with self._lock:

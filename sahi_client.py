@@ -235,7 +235,8 @@ class SahiBrokerAdapter:
 
     def get_ltp(self, instrument_id: int) -> float:
         ltp = self.get_quote_snapshot(instrument_id)["ltp"]
-        assert ltp is not None
+        if ltp is None:
+            raise RuntimeError(f"No LTP for instrument {instrument_id}")
         return ltp
 
     def start_tick_stream(self, instrument_ids: list[int], on_tick: Callable[[int, float, int], None]) -> None:

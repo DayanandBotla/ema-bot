@@ -385,7 +385,8 @@ class BotRuntime:
                 profile = broker.connect()
                 self.log_event("INFO", f"Authenticated with Sahi API ({profile.get('name', 'Account')}).")
 
-                assert broker.nifty_instrument_id is not None
+                if broker.nifty_instrument_id is None:
+                    raise RuntimeError("NIFTY 50 instrument id not resolved from the scrip master.")
                 warmup = broker.fetch_historical_candles(broker.nifty_instrument_id, days=5)
                 with self._lock:
                     if warmup:

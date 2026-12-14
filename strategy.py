@@ -466,7 +466,11 @@ class EMASniperStrategy:
 
         c22, c44 = self.ema22_series[-1], self.ema44_series[-1]
         p22, p44 = self.ema22_series[-2], self.ema44_series[-2]
-        assert c22 is not None and c44 is not None and p22 is not None and p44 is not None
+        if c22 is None or c44 is None or p22 is None or p44 is None:
+            return SignalDecision(
+                action="WAIT", direction=None, quality_score=0, ema22=c22, ema44=c44, candle=candle,
+                reason="EMA values unavailable (gap in candle history); no signal.",
+            )
 
         prev_diff = p22 - p44
         curr_diff = c22 - c44

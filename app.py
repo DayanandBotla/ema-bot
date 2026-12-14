@@ -123,6 +123,7 @@ class BotRuntime:
                     "trade_counter": self.strategy.trade_counter,
                     "day_losses": self.strategy.day_losses,
                     "day_trades": self.strategy.day_trades,
+                    "last_loss_direction": self.strategy.last_loss_direction,
                     "last_loss_ts_ms": self.strategy.last_loss_ts_ms,
                     "halted_reason": self.strategy.halted_reason,
                     "active_contract": self._active_contract,
@@ -179,6 +180,7 @@ class BotRuntime:
             self.strategy.trade_counter = int(data.get("trade_counter") or 0)
             self.strategy.day_losses = int(data.get("day_losses") or 0)
             self.strategy.last_loss_ts_ms = data.get("last_loss_ts_ms")
+            self.strategy.last_loss_direction = data.get("last_loss_direction")
             self.strategy.halted_reason = data.get("halted_reason")
             self._active_contract = data.get("active_contract")
             self.strategy.closed_trades = [

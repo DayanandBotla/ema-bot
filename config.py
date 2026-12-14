@@ -64,6 +64,26 @@ class BotConfig:
     max_losses_per_day: int = 2                 # Daily loss-count cap (0 = unlimited)
     max_spread_pct: float = 1.5                 # Live SAHI option bid-ask spread cap % (0 = disabled)
 
+    # ---- Phase 2 filters: all OFF by default and NOT validated on data. Each is evaluated and written to
+    # logs/decisions.jsonl on every crossover (shadow mode) whether on or off, for A/B analysis.
+    enable_extension_filter: bool = False      # F1: skip if |close - EMA44| > max_extension_atr x ATR
+    max_extension_atr: float = 1.25
+    enable_prior_run_filter: bool = False      # F2: skip if the last prior_run_bars already moved > x ATR
+    prior_run_bars: int = 6
+    max_prior_run_atr: float = 2.0
+    enable_gap_filter: bool = False            # F6: on a gap day (|gap| >= max_gap_pct) skip until gap_skip_until_ist
+    max_gap_pct: float = 0.5
+    gap_skip_until_ist: str = "09:45"
+    enable_late_entry_cutoff: bool = False     # F5: no entries after late_entry_cutoff_ist (bar close time)
+    late_entry_cutoff_ist: str = "14:00"
+    enable_expiry_day_cutoff: bool = False     # F4: no entries on weekly expiry day after expiry_day_cutoff_ist
+    expiry_day_cutoff_ist: str = "11:00"
+    enable_same_dir_block_after_loss: bool = False  # Anti-FOMO: after a loss, same direction blocked until an opposite cross
+
+    # Optional fixed target in R multiples of the signal-candle SL distance (off = "let it run")
+    enable_r_target: bool = False
+    target_r_mult: float = 2.0
+
     # Stop-loss & trailing exits ("Let Chart Move Run" defaults: TSL Off, EMA22 Trail Off)
     sl_buffer_pts: float = 3.0         # Buffer beyond signal candle low/high
     sl_on_candle_close: bool = True    # Trigger signal-candle SL on 5-min close
@@ -141,6 +161,10 @@ class BotConfig:
         if min(self.brokerage_per_order_rs, self.stt_sell_pct, self.exchange_txn_pct, self.sebi_fee_pct,
                self.stamp_duty_buy_pct, self.gst_pct, self.paper_slippage_pts) < 0:
             errors.append("Cost rates and paper slippage cannot be negative.")
+        if min(self.max_extension_atr, self.max_prior_run_atr, self.max_gap_pct) <= 0 or self.prior_run_bars < 1:
+            errors.append("Phase 2 filter thresholds must be positive (prior_run_bars >= 1).")
+        if self.target_r_mult <= 0:
+            errors.append("Target R multiple must be greater than 0.")
         if self.max_spread_pct < 0:
             errors.append("Max spread % cannot be negative.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:
@@ -154,6 +178,9 @@ class BotConfig:
             ("square_off_ist", self.square_off_ist),
             ("midday_skip_start_ist", self.midday_skip_start_ist),
             ("midday_skip_end_ist", self.midday_skip_end_ist),
+            ("gap_skip_until_ist", self.gap_skip_until_ist),
+            ("late_entry_cutoff_ist", self.late_entry_cutoff_ist),
+            ("expiry_day_cutoff_ist", self.expiry_day_cutoff_ist),
         ):
             if not hhmm_re.match(val):
                 errors.append(f"{label} must be HH:MM (24h).")

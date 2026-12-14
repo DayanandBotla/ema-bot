@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -34,10 +35,19 @@ BASE_DIR = Path(__file__).resolve().parent
 
 class BotRuntime:
     def __init__(self, state_path: Optional[Path] = None) -> None:
+        key_id = os.getenv("SAHI_KEY_ID", "").strip()
+        secret = os.getenv("SAHI_SECRET", "").strip()
+        totp = os.getenv("SAHI_TOTP_SECRET", "").strip()
+        default_feed = os.getenv("FEED_SOURCE", "").strip().upper()
+        if default_feed not in ("SAHI", "SIMULATOR"):
+            default_feed = "SAHI" if (key_id and secret) else "SIMULATOR"
+
         self.config = BotConfig(
-            sahi_key_id=os.getenv("SAHI_KEY_ID", ""),
-            sahi_secret=os.getenv("SAHI_SECRET", ""),
-            sahi_totp_secret=os.getenv("SAHI_TOTP_SECRET", ""),
+            mode="PAPER",
+            feed_source=default_feed,  # type: ignore[arg-type]
+            sahi_key_id=key_id,
+            sahi_secret=secret,
+            sahi_totp_secret=totp,
         )
         self.strategy = EMASniperStrategy(self.config)
         self.aggregator = CandleAggregator(self.config.timeframe_min)
@@ -66,6 +76,8 @@ class BotRuntime:
             with self._lock:
                 payload = {
                     "date_ist": self._session_date_ist,
+                    "mode": self.config.mode,
+                    "feed_source": self.config.feed_source,
                     "realized_pnl_rs": self.strategy.realized_pnl_rs,
                     "trade_counter": self.strategy.trade_counter,
                     "day_losses": self.strategy.day_losses,
@@ -91,6 +103,10 @@ class BotRuntime:
             return
         today = datetime.now(IST).strftime("%Y-%m-%d")
         if data.get("date_ist") != today:
+            return
+        if data.get("mode") and data.get("mode") != self.config.mode:
+            return
+        if data.get("feed_source") and data.get("feed_source") != self.config.feed_source:
             return
         with self._lock:
             self._session_date_ist = today
@@ -258,8 +274,12 @@ class BotRuntime:
                 warmup = broker.fetch_historical_candles(broker.nifty_instrument_id, days=5)
                 with self._lock:
                     if warmup:
-                        self.strategy.load_history(warmup)
-                        self.last_spot = warmup[-1].close
+                        merged = {c.timestamp_ms: c for c in self.strategy.candles}
+                        for c in warmup:
+                            merged.setdefault(c.timestamp_ms, c)
+                        ordered = [merged[ts] for ts in sorted(merged)]
+                        self.strategy.load_history(ordered)
+                        self.last_spot = ordered[-1].close
                         self.log_event("INFO", f"Loaded {len(warmup)} historical 5-min NIFTY candles from Sahi.")
                     else:
                         self.log_event(
@@ -591,7 +611,25 @@ class BotRuntime:
 
 
 runtime = BotRuntime()
-app = FastAPI(title="Sahi EMA 22/44 Intraday Sniper Bot")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    auto_start = os.getenv("AUTO_START_PAPER", "true").strip().lower() not in ("0", "false", "no", "off")
+    if auto_start:
+        try:
+            runtime.config.mode = "PAPER"
+            runtime.start()
+        except Exception as exc:
+            runtime.log_event("ERROR", f"Auto-start in PAPER mode failed: {exc}")
+    try:
+        yield
+    finally:
+        if runtime.running:
+            runtime.stop("Server shutdown")
+
+
+app = FastAPI(title="Sahi EMA 22/44 Intraday Sniper Bot", lifespan=lifespan)
 
 
 class ConfigUpdate(BaseModel):
@@ -649,3 +687,14 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             await asyncio.sleep(0.5)
     except WebSocketDisconnect:
         pass
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "app:app",
+        host=os.getenv("HOST", "127.0.0.1"),
+        port=int(os.getenv("PORT", "8000")),
+        reload=False,
+    )

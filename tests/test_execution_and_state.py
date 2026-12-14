@@ -1,10 +1,14 @@
+import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from app import BotRuntime
+from fastapi.testclient import TestClient
+
+from app import BotRuntime, app, runtime
 from config import BotConfig
 from sahi_client import SahiBrokerAdapter
 from strategy import Candle, CandleAggregator, EMASniperStrategy, IST
@@ -193,6 +197,70 @@ class TestExecutionAndState(unittest.TestCase):
         errs = bad.validate()
         self.assertTrue(any("Min candle range" in e for e in errs))
         self.assertTrue(any("entry_start_ist" in e for e in errs))
+
+    def test_sahi_best_buys_sells_spread_and_preopen_tick_guard(self):
+        adapter = SahiBrokerAdapter(BotConfig())
+        mock_api = MagicMock()
+        mock_api.get_quotes.return_value = {
+            "data": {
+                "2101944": {
+                    "last_trade_price": 16500,
+                    "best_buys": [{"price": 16400, "qty": 65, "num_orders": 1}],
+                    "best_sells": [{"price": 16600, "qty": 65, "num_orders": 1}],
+                }
+            }
+        }
+        adapter.api = mock_api
+        snap = adapter.get_quote_snapshot(2101944)
+        self.assertAlmostEqual(snap["ltp"], 165.0)
+        self.assertAlmostEqual(snap["spread_pct"], (2.0 / 165.0) * 100.0, places=4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = BotRuntime(state_path=Path(tmp) / "state.json")
+            rt.config = BotConfig(mode="PAPER", feed_source="SAHI", sahi_key_id="pk", sahi_secret="sk")
+            rt.strategy = EMASniperStrategy(rt.config)
+            today_preopen = datetime.now(IST).replace(hour=9, minute=5, second=0, microsecond=0)
+            yesterday = today_preopen.replace(hour=15, minute=20) - timedelta(days=1)
+            rt._handle_spot_tick(25900.0, int(today_preopen.timestamp() * 1000), today_preopen)
+            rt._handle_spot_tick(25880.0, int(yesterday.timestamp() * 1000), yesterday)
+            self.assertIsNone(rt.aggregator.current)
+
+    def test_state_isolation_by_feed_and_lifespan_autostart_paper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            today = datetime.now(IST).strftime("%Y-%m-%d")
+            state_file.write_text(
+                json.dumps({
+                    "date_ist": today,
+                    "mode": "PAPER",
+                    "feed_source": "SIMULATOR",
+                    "realized_pnl_rs": -2500.0,
+                    "trade_counter": 2,
+                    "day_losses": 2,
+                    "closed_trades": [],
+                }),
+                encoding="utf-8",
+            )
+            rt_sahi = BotRuntime(state_path=state_file)
+            rt_sahi.config.feed_source = "SAHI"
+            rt_sahi.strategy = EMASniperStrategy(rt_sahi.config)
+            rt_sahi._load_persisted_state()
+            self.assertEqual(rt_sahi.strategy.realized_pnl_rs, 0.0)
+            self.assertEqual(rt_sahi.strategy.day_losses, 0)
+
+        prev_cfg = runtime.config
+        try:
+            runtime.config = BotConfig(mode="PAPER", feed_source="SIMULATOR")
+            with patch.dict(os.environ, {"AUTO_START_PAPER": "true"}):
+                with TestClient(app) as client:
+                    res = client.get("/api/state")
+                    self.assertEqual(res.status_code, 200)
+                    data = res.json()
+                    self.assertTrue(data["running"])
+                    self.assertEqual(data["config"]["mode"], "PAPER")
+            self.assertFalse(runtime.running)
+        finally:
+            runtime.config = prev_cfg
 
 
 if __name__ == "__main__":

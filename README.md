@@ -21,12 +21,15 @@ source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env        # Add your Sahi API keys when ready for SAHI feed
 uvicorn app:app --host 127.0.0.1 --port 8000
+# or: python app.py
 ```
 
+When `.env` contains `SAHI_KEY_ID` and `SAHI_SECRET` (plus `SAHI_TOTP_SECRET` if required), launching the server **automatically starts trading in `PAPER MODE` using the `SAHI` live feed** (or falls back to the built-in simulator if credentials are absent). Set `AUTO_START_PAPER=false` in `.env` to boot idle instead.
+
 Open **http://127.0.0.1:8000** in your browser:
-1. Test immediately in **PAPER MODE + Built-in Simulator** (no credentials required) to watch live 5-min EMA 22/44 crossovers, quality filtering, 5-min SL, and ₹1,000 profit-jump TSL.
-2. Switch Feed to **Sahi Live API** (still in **PAPER MODE**) during market hours (`09:20–14:45 IST`) to validate live NIFTY50 signals and simulated ATM fills.
-3. Only switch to **LIVE MODE** after registering your machine's static IPv4 in the Sahi API Dashboard.
+1. Monitor live NIFTY50 5-min candles, EMA 22/44 signals, quality checks, and simulated ATM fills automatically in **PAPER MODE**.
+2. Click **Stop** if you want to adjust any settings before restarting.
+3. Only switch to **LIVE MODE** after validating Paper Mode and registering your machine's static IPv4 in the Sahi API Dashboard.
 
 ## Run Unit Tests
 

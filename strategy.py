@@ -370,11 +370,27 @@ class EMASniperStrategy:
     def compute_atm_strike(self, spot: float) -> int:
         return int(round(spot / 50.0) * 50)
 
-    def compute_lots(self, option_ltp: float, lot_size: int) -> int:
+    def planned_sl_pts(self, option_type: str, signal_candle: Candle) -> float:
+        """Spot distance from the signal close to the signal-candle SL level."""
+        if option_type == "CE":
+            return max(0.0, signal_candle.close - (signal_candle.low - self.config.sl_buffer_pts))
+        return max(0.0, (signal_candle.high + self.config.sl_buffer_pts) - signal_candle.close)
+
+    def compute_lots(self, option_ltp: float, lot_size: int, sl_pts: Optional[float] = None) -> int:
+        """
+        Lots to trade. Returns 0 when the sizing rule cannot afford even one lot
+        (callers must skip the trade rather than force a minimum of 1).
+        """
+        lot_size = max(1, int(lot_size))
         if self.config.sizing_mode == "FIXED_LOTS":
             return max(1, int(self.config.lots))
+        if self.config.sizing_mode == "RISK_BASED":
+            if sl_pts is None or sl_pts <= 0:
+                return 0
+            risk_per_lot = sl_pts * self.config.assumed_option_delta * lot_size
+            return int(self.config.risk_per_trade_rs // risk_per_lot) if risk_per_lot > 0 else 0
         cost_per_lot = max(option_ltp * lot_size, 1.0)
-        return max(1, int(self.config.capital_rs // cost_per_lot))
+        return int(self.config.capital_rs // cost_per_lot)
 
     def _count_recent_crosses(self, lookback: int) -> int:
         """Counts 22/44 crossovers in the prior `lookback` bars (excluding current bar)."""

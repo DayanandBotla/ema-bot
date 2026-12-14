@@ -507,7 +507,12 @@ class BotRuntime:
                 lot_size = self.config.default_lot_size
                 sim_ltp = 165.0
                 opt_ltp = sim_ltp + self.config.paper_slippage_pts
-                lots = self.strategy.compute_lots(opt_ltp, lot_size)
+                lots = self.strategy.compute_lots(
+                    opt_ltp, lot_size, self.strategy.planned_sl_pts(option_type, signal_candle)
+                )
+                if lots < 1:
+                    self.log_event("WARN", f"Signal skipped ({option_type}): sizing gives 0 lots ({self.config.sizing_mode}).", now_ist)
+                    return
                 qty = lots * lot_size
                 symbol = f"NIFTY_WK_{atm_strike}{option_type}"
                 self._active_contract = {"symbol": symbol, "freeze_quantity": DEFAULT_NIFTY_FREEZE_QTY, "lot_size": lot_size}
@@ -553,7 +558,16 @@ class BotRuntime:
                 )
                 return
             lot_size = contract["lot_size"]
-            lots = self.strategy.compute_lots(opt_ltp, lot_size)
+            sl_pts = self.strategy.planned_sl_pts(option_type, signal_candle)
+            lots = self.strategy.compute_lots(opt_ltp, lot_size, sl_pts)
+            if lots < 1:
+                self.log_event(
+                    "WARN",
+                    f"Signal skipped ({contract['symbol']}): {self.config.sizing_mode} sizing gives 0 lots "
+                    f"(SL {sl_pts:.1f} pts, premium ₹{opt_ltp:.2f}).",
+                    now_ist,
+                )
+                return
             qty = lots * lot_size
             order_id = None
             cat_sl_id = None

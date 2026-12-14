@@ -264,21 +264,24 @@ def run_backtest(
             elif decision.direction:
                 atm = strat.compute_atm_strike(candle.close)
                 entry_px = base_premium + slippage_pts
-                lots = strat.compute_lots(entry_px, lot_size)
+                lots = strat.compute_lots(entry_px, lot_size, strat.planned_sl_pts(decision.direction, candle))
+                if lots < 1:
+                    skipped_signals["Sizing gives 0 lots"] += 1
                 qty = lots * lot_size
-                strat.open_position(
-                    option_type=decision.direction,
-                    symbol=f"NIFTY_{atm}{decision.direction}",
-                    instrument_id=atm,
-                    strike=atm,
-                    qty=qty,
-                    lots=lots,
-                    entry_option_price=entry_px,
-                    signal_candle=candle,
-                    quality_score=decision.quality_score,
-                    now_ist=dt_ist,
-                )
-                entry_ts_ms = candle.timestamp_ms
+                if lots >= 1:
+                    strat.open_position(
+                        option_type=decision.direction,
+                        symbol=f"NIFTY_{atm}{decision.direction}",
+                        instrument_id=atm,
+                        strike=atm,
+                        qty=qty,
+                        lots=lots,
+                        entry_option_price=entry_px,
+                        signal_candle=candle,
+                        quality_score=decision.quality_score,
+                        now_ist=dt_ist,
+                    )
+                    entry_ts_ms = candle.timestamp_ms
 
         peak_equity = max(peak_equity, cum_pnl)
         max_drawdown = max(max_drawdown, peak_equity - cum_pnl)

@@ -16,10 +16,14 @@ class BotConfig:
     sahi_totp_secret: str = ""
 
     # Position sizing
-    sizing_mode: Literal["FIXED_LOTS", "CAPITAL_BASED"] = "FIXED_LOTS"
+    sizing_mode: Literal["FIXED_LOTS", "CAPITAL_BASED", "RISK_BASED"] = "FIXED_LOTS"
     lots: int = 1
     capital_rs: float = 50000.0
     default_lot_size: int = 65  # Updated dynamically from Sahi scrip master
+    # RISK_BASED: lots = floor(risk_per_trade_rs / (SL distance pts x assumed_option_delta x lot size));
+    # the trade is skipped when that is below 1 lot.
+    risk_per_trade_rs: float = 1500.0
+    assumed_option_delta: float = 0.5
 
     # Risk limits (Max trades: 0 = unlimited; Max loss default ₹5,000)
     max_daily_loss_rs: float = 5000.0
@@ -96,6 +100,10 @@ class BotConfig:
             errors.append("Lots must be at least 1.")
         if self.sizing_mode == "CAPITAL_BASED" and self.capital_rs < 5000:
             errors.append("Capital must be at least ₹5,000.")
+        if self.sizing_mode == "RISK_BASED" and self.risk_per_trade_rs <= 0:
+            errors.append("Risk per trade must be greater than ₹0.")
+        if not (0.05 <= self.assumed_option_delta <= 1.0):
+            errors.append("Assumed option delta must be between 0.05 and 1.0.")
         if self.ema_fast >= self.ema_slow:
             errors.append("Fast EMA must be smaller than Slow EMA.")
         if not (0 <= self.min_quality_score <= 100):

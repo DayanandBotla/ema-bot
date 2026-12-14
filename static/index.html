@@ -260,6 +260,7 @@
             <select id="sizing_mode" onchange="toggleSizingInputs()">
               <option value="FIXED_LOTS" selected>Fixed Lots</option>
               <option value="CAPITAL_BASED">Capital Based (₹)</option>
+              <option value="RISK_BASED">Risk per Trade (₹, sized to SL)</option>
             </select>
           </div>
           <div class="field" id="lotsWrap">
@@ -269,6 +270,10 @@
           <div class="field" id="capWrap" style="display:none;">
             <label>Capital (₹)</label>
             <input id="capital_rs" type="number" min="5000" step="5000" value="50000" />
+          </div>
+          <div class="field" id="riskWrap" style="display:none;">
+            <label>Risk per Trade (₹)</label>
+            <input id="risk_per_trade_rs" type="number" min="100" step="100" value="1500" />
           </div>
         </div>
       </div>
@@ -453,6 +458,7 @@
       const mode = document.getElementById("sizing_mode").value;
       document.getElementById("lotsWrap").style.display = mode === "FIXED_LOTS" ? "flex" : "none";
       document.getElementById("capWrap").style.display = mode === "CAPITAL_BASED" ? "flex" : "none";
+      document.getElementById("riskWrap").style.display = mode === "RISK_BASED" ? "flex" : "none";
     }
 
     function syncPreview() {
@@ -483,6 +489,7 @@
         sizing_mode: document.getElementById("sizing_mode").value,
         lots: Number(document.getElementById("lots").value),
         capital_rs: Number(document.getElementById("capital_rs").value),
+        risk_per_trade_rs: Number(document.getElementById("risk_per_trade_rs").value),
         enable_ema22_trail: document.getElementById("enable_ema22_trail").checked,
         enable_profit_jump_tsl: document.getElementById("enable_profit_jump_tsl").checked,
         profit_jump_step_rs: Number(document.getElementById("profit_jump_step_rs").value),

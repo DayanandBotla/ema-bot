@@ -85,3 +85,28 @@ class TestShadowFilters(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRTarget(unittest.TestCase):
+    def _pos(self, cfg):
+        from datetime import datetime
+        from strategy import IST
+        s = EMASniperStrategy(cfg)
+        sig = make_candle(1, 25900, 25925, 25895, 25920)  # CE SL = 25892 -> R = 28 pts
+        s.open_position(option_type="CE", symbol="X", instrument_id=1, strike=25900, qty=65, lots=1,
+                        entry_option_price=150, signal_candle=sig, quality_score=100,
+                        now_ist=datetime(2026, 12, 11, 10, 0, tzinfo=IST))
+        return s
+
+    def test_target_is_tracked_in_shadow_and_exits_only_when_enabled(self):
+        s = self._pos(BotConfig(target_r_mult=2.0))
+        self.assertAlmostEqual(s.position.target_spot_level, 25920 + 56)
+        self.assertIsNone(s.on_spot_price(25910))
+        self.assertAlmostEqual(s.position.mae_spot_pts, -10)
+        self.assertIsNone(s.on_spot_price(25980))
+        self.assertTrue(s.position.target_touched)
+        self.assertAlmostEqual(s.position.mfe_spot_pts, 60)
+
+        s2 = self._pos(BotConfig(enable_r_target=True, target_r_mult=2.0))
+        self.assertIsNone(s2.on_spot_price(25970))
+        self.assertIn("R-Target Hit", s2.on_spot_price(25976))

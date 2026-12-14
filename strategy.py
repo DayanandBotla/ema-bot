@@ -120,6 +120,11 @@ class ActivePosition:
     context: dict = field(default_factory=dict)
     # Estimated round-trip charges, so live P&L and the daily loss check are net of costs
     est_cost_rs: float = 0.0
+    # R-multiple target on spot (always computed; only exits when enable_r_target) and excursions
+    target_spot_level: Optional[float] = None
+    target_touched: bool = False
+    mfe_spot_pts: float = 0.0
+    mae_spot_pts: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.original_qty:
@@ -793,6 +798,24 @@ class EMASniperStrategy:
 
         return {"exit_reason": exit_reason, "entry_decision": decision}
 
+    def on_spot_price(self, spot: float) -> Optional[str]:
+        """
+        Tracks max favourable/adverse spot excursion (for SL/target analysis) and checks the
+        optional R-multiple target. Returns an exit reason only when enable_r_target is on.
+        """
+        pos = self.position
+        if pos is None:
+            return None
+        sign = 1.0 if pos.option_type == "CE" else -1.0
+        move = sign * (spot - pos.entry_spot)
+        pos.mfe_spot_pts = max(pos.mfe_spot_pts, move)
+        pos.mae_spot_pts = min(pos.mae_spot_pts, move)
+        if pos.target_spot_level is not None and sign * (spot - pos.target_spot_level) >= 0:
+            pos.target_touched = True
+            if self.config.enable_r_target:
+                return f"R-Target Hit ({self.config.target_r_mult:g}R, spot {spot:.1f} vs target {pos.target_spot_level:.1f})"
+        return None
+
     def on_option_tick(self, option_price: float) -> Optional[str]:
         """
         Updates active position P&L on every live tick and checks:
@@ -888,7 +911,14 @@ class EMASniperStrategy:
             if option_type == "CE"
             else signal_candle.high + self.config.sl_buffer_pts
         )
+        risk_pts = abs(signal_candle.close - sl_level)
+        target = (
+            signal_candle.close + self.config.target_r_mult * risk_pts
+            if option_type == "CE"
+            else signal_candle.close - self.config.target_r_mult * risk_pts
+        )
         pos = ActivePosition(
+            target_spot_level=target,
             trade_id=self.trade_counter,
             option_type=option_type,
             symbol=symbol,

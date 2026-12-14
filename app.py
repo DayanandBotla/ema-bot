@@ -590,6 +590,11 @@ class BotRuntime:
                     self._execute_exit(f"Auto Square-Off ({self.config.square_off_ist} IST)", now_ist)
                 return
 
+            if self.strategy.position is not None:
+                target_reason = self.strategy.on_spot_price(spot)
+                if target_reason and not self._order_in_flight and not self._pending_exit_reason:
+                    self._execute_exit(target_reason, now_ist)
+
             if self.config.feed_source == "SIMULATOR" and self.strategy.position is not None:
                 pos = self.strategy.position
                 sim_opt = MarketSimulator.simulate_option_price(pos.entry_spot, spot, pos.option_type)
@@ -981,6 +986,12 @@ class BotRuntime:
             "exit_fill_source": exit_source,
             "exit_slippage_vs_ltp": round(ltp - avg_exit, 2) if ltp else None,
             "charges": charges,
+            "sl_spot_level": pos.sl_spot_level,
+            "target_spot_level": pos.target_spot_level,
+            "target_r_mult": self.config.target_r_mult,
+            "target_touched": pos.target_touched,
+            "mfe_spot_pts": round(pos.mfe_spot_pts, 2),
+            "mae_spot_pts": round(pos.mae_spot_pts, 2),
         })
         pos.est_cost_rs = 0.0  # replaced by the actual charges below
         self._last_closed_context = dict(pos.context)

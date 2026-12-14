@@ -1,35 +1,46 @@
 """
-Historical Backtester for Sahi EMA 22/44 Intraday Sniper Bot.
+Historical backtester for the EMA 22/44 NIFTY options bot.
 
-Default mode follows "Let Chart Move Run" (Profit-Jump TSL Off, EMA 22 Trail Off):
-  - Enters on quality-scored 5-min EMA 22/44 crossovers
-  - Exits on 5-min close SL beyond signal candle, opposite 22/44 crossover,
-    daily max-loss breach, or 15:15 IST square-off
-  - Models realistic NIFTY option slippage, NSE/STT/GST charges, and intraday theta decay
+Read before trusting any number it prints:
+  - Without real option prices the premium is MODELLED. The default model is Black-Scholes on the
+    ATM strike with the real weekly-expiry calendar (Thursday, Tuesday from 1 Sep 2025) and a
+    constant IV (--iv) or an India VIX series (--vix-csv). It captures theta/gamma by days to
+    expiry, but not intraday IV moves or the real bid-ask. Treat rupee results as estimates;
+    compare filters on the same model, and check sensitivity to --iv and --slippage.
+  - --pricing legacy reproduces the old fixed-premium model (Rs 160, delta 0.5, 2.5 pts/hr theta)
+    for comparison only.
+  - Timing matches live: a bar is acted on at its CLOSE time (bar start + 5 min); square-off
+    happens at the close of the bar that ends at 15:15.
+  - Costs are itemised (costs.py) and slippage is applied per side in option points.
+  - Use --split-date for an in-sample / out-of-sample report and --folds for chronological
+    walk-forward periods. Never tune on the full dataset.
 
-Run on real Sahi historical 5-min candles:
-    python3 backtest.py --source sahi --days 30 --lots 1 --max-loss 5000
-
-Or run on any 5-min NIFTY50 CSV (columns: timestamp/datetime, open, high, low, close):
-    python3 backtest.py --csv nifty_5m.csv --lots 1 --max-loss 5000
+Run on Sahi history:   python3 backtest.py --source sahi --days 365 --split-date 2026-07-01
+Run on a 5-min CSV:     python3 backtest.py --csv nifty_5m.csv --folds 4
+CSV columns: timestamp/datetime (bar START, IST), open, high, low, close[, volume]
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import os
 from collections import Counter
-from datetime import datetime
-from typing import Optional
+from dataclasses import replace
+from datetime import date, datetime, time as dtime, timedelta
+from typing import Any, Callable, Optional
 
 from dotenv import load_dotenv
 
 from config import BotConfig
-from sahi_client import SahiBrokerAdapter
+from costs import rates_from_config, round_trip_charges
+from expiry import nifty_weekly_expiry
 from strategy import Candle, EMASniperStrategy, IST
 
 load_dotenv()
+
+RISK_FREE = 0.065
 
 
 def parse_timestamp_ms(val: str) -> int:
@@ -79,15 +90,57 @@ def load_candles_from_csv(path: str) -> list[Candle]:
                 continue
             if h < max(o, c) or l > min(o, c):
                 continue
-            by_ts[ts_ms] = Candle(
-                timestamp_ms=ts_ms,
-                open=o,
-                high=h,
-                low=l,
-                close=c,
-                volume=vol if math.isfinite(vol) else 0.0,
-            )
+            by_ts[ts_ms] = Candle(ts_ms, o, h, l, c, vol if math.isfinite(vol) else 0.0)
     return [by_ts[ts] for ts in sorted(by_ts)]
+
+
+def load_vix_series(path: str) -> list[tuple[int, float]]:
+    """CSV with a timestamp column and close (India VIX level, e.g. 13.5). Returns sorted (ts_ms, iv)."""
+    out: list[tuple[int, float]] = []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        fields = {name.strip().lower(): name for name in (reader.fieldnames or [])}
+        ts_col = next((fields[k] for k in ("timestamp", "datetime", "date", "time") if k in fields), None)
+        if not ts_col or "close" not in fields:
+            raise ValueError("VIX CSV needs a timestamp column and a close column.")
+        for row in reader:
+            v = float(row[fields["close"]])
+            if math.isfinite(v) and v > 0:
+                out.append((parse_timestamp_ms(row[ts_col]), v / 100.0))
+    out.sort()
+    return out
+
+
+# ---------------------------------------------------------------- option pricing
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def bs_price(spot: float, strike: float, years: float, iv: float, option_type: str, r: float = RISK_FREE) -> float:
+    """Black-Scholes price of a European option (NSE index options are European)."""
+    intrinsic = max(0.0, spot - strike) if option_type == "CE" else max(0.0, strike - spot)
+    if years <= 0 or iv <= 0:
+        return intrinsic
+    sq = iv * math.sqrt(years)
+    d1 = (math.log(spot / strike) + (r + 0.5 * iv * iv) * years) / sq
+    d2 = d1 - sq
+    if option_type == "CE":
+        return spot * _norm_cdf(d1) - strike * math.exp(-r * years) * _norm_cdf(d2)
+    return strike * math.exp(-r * years) * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
+
+
+def select_expiry(dt_ist: datetime, cfg: BotConfig) -> date:
+    """Mirrors the live contract choice: nearest weekly expiry, the next one after 13:00 on expiry day."""
+    exp = nifty_weekly_expiry(dt_ist.date(), cfg.holiday_set())
+    if exp == dt_ist.date() and cfg.use_next_expiry_after_1300 and dt_ist.strftime("%H:%M") >= "13:00":
+        exp = nifty_weekly_expiry(dt_ist.date() + timedelta(days=1), cfg.holiday_set())
+    return exp
+
+
+def years_to_expiry(dt_ist: datetime, expiry: date) -> float:
+    exp_dt = datetime.combine(expiry, dtime(15, 30), tzinfo=IST)
+    return max(0.0, (exp_dt - dt_ist).total_seconds()) / (365.0 * 24 * 3600)
 
 
 def estimate_atm_option_price(
@@ -98,10 +151,7 @@ def estimate_atm_option_price(
     held_minutes: float = 0.0,
     theta_pts_per_hr: float = 2.5,
 ) -> float:
-    """
-    Approximates ATM NIFTY option premium from spot moves (delta ~0.50 + slight gamma)
-    minus intraday theta decay when historical option-tick data is not supplied.
-    """
+    """LEGACY model (fixed premium, delta 0.5, constant theta). Kept only for comparison."""
     delta = 0.50 if option_type == "CE" else -0.50
     move = (spot - entry_spot) * delta
     gamma = 0.0005 * ((spot - entry_spot) ** 2)
@@ -109,266 +159,283 @@ def estimate_atm_option_price(
     return max(1.0, round(base_premium + move + gamma - theta_decay, 2))
 
 
-def compute_round_trip_charges(
-    entry_px: float,
-    exit_px: float,
-    qty: int,
-    brokerage_rs: float = 40.0,
-    statutory_tax_rate: float = 0.0012,
-) -> float:
-    """
-    Realistic NSE NFO round-trip transaction costs:
-    ₹20/order brokerage (₹40 round-trip) + ~0.12% on buy+sell premium turnover
-    (covers sell-side STT, NSE transaction charges, SEBI fee, stamp duty, and GST).
-    """
-    turnover = (entry_px + exit_px) * qty
-    return round(brokerage_rs + turnover * statutory_tax_rate, 2)
+class OptionPricer:
+    """Prices the traded option at any spot/time during a trade."""
 
+    def __init__(self, cfg: BotConfig, mode: str = "bs", iv: float = 0.13,
+                 vix: Optional[list[tuple[int, float]]] = None,
+                 base_premium: float = 160.0, theta_pts_per_hr: float = 2.5):
+        self.cfg, self.mode, self.iv, self.vix = cfg, mode, iv, vix or []
+        self.base_premium, self.theta = base_premium, theta_pts_per_hr
+        self._vix_idx = 0
+
+    def iv_at(self, ts_ms: int) -> float:
+        if not self.vix:
+            return self.iv
+        while self._vix_idx + 1 < len(self.vix) and self.vix[self._vix_idx + 1][0] <= ts_ms:
+            self._vix_idx += 1
+        return self.vix[self._vix_idx][1]
+
+    def price(self, *, option_type: str, strike: float, expiry: date, entry_spot: float,
+              entry_ts_ms: int, spot: float, ts_ms: int) -> float:
+        if self.mode == "legacy":
+            held = max(0.0, (ts_ms - entry_ts_ms) / 60_000.0)
+            return estimate_atm_option_price(entry_spot, spot, option_type, self.base_premium, held, self.theta)
+        dt = datetime.fromtimestamp(ts_ms / 1000, tz=IST)
+        px = bs_price(spot, strike, years_to_expiry(dt, expiry), self.iv_at(ts_ms), option_type)
+        return max(0.05, round(px, 2))
+
+
+# ---------------------------------------------------------------- metrics
+
+def summarize(trades: list[dict], label: str = "") -> dict:
+    n = len(trades)
+    pnls = [t["pnl_rs"] for t in trades]
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p <= 0]
+    gp, gl = sum(wins), abs(sum(losses))
+    cum = peak = dd = 0.0
+    for pnl in pnls:
+        cum += pnl
+        peak = max(peak, cum)
+        dd = max(dd, peak - cum)
+    streak = worst = 0
+    for pnl in pnls:
+        streak = streak + 1 if pnl <= 0 else 0
+        worst = max(worst, streak)
+    out: dict[str, Any] = {
+        "label": label,
+        "trades": n,
+        "win_rate_pct": round(len(wins) / n * 100, 2) if n else 0.0,
+        "profit_factor": round(gp / gl, 2) if gl > 0 else ("INF" if gp > 0 else 0.0),
+        "avg_win_rs": round(gp / len(wins), 2) if wins else 0.0,
+        "avg_loss_rs": round(-gl / len(losses), 2) if losses else 0.0,
+        "expectancy_rs": round(sum(pnls) / n, 2) if n else 0.0,
+        "net_pnl_rs": round(sum(pnls), 2),
+        "closed_trade_max_dd_rs": round(dd, 2),
+        "max_losing_streak": worst,
+    }
+    if n < 100:
+        out["warning"] = f"only {n} trades: too few to conclude anything"
+    return out
+
+
+# ---------------------------------------------------------------- backtest
 
 def run_backtest(
     candles: list[Candle],
     config: BotConfig,
     slippage_pts: float = 1.0,
-    brokerage_per_trade_rs: float = 40.0,
-    statutory_tax_rate: float = 0.0012,
+    pricer: Optional[OptionPricer] = None,
     theta_pts_per_hr: float = 2.5,
     base_premium: float = 160.0,
+    on_decision: Optional[Callable[[dict], None]] = None,
 ) -> dict:
+    """
+    Replays 5-min candles through the live strategy code. `on_decision` receives one record per
+    evaluated crossover (same shape as logs/decisions.jsonl) for offline filter analysis.
+    """
+    pricer = pricer or OptionPricer(config, mode="bs")
+    if pricer.mode == "legacy":
+        pricer.theta, pricer.base_premium = theta_pts_per_hr, base_premium
     strat = EMASniperStrategy(config)
+    rates = rates_from_config(config)
     lot_size = config.default_lot_size
+    bar_ms = config.timeframe_min * 60_000
 
+    trades: list[dict] = []
+    rejected_signals = 0
+    skipped: Counter = Counter()
+    total_charges = total_slippage = 0.0
+    realized = 0.0
+    mtm_peak = mtm_dd = 0.0
     current_day: Optional[str] = None
     trading_days: set[str] = set()
-    all_trades = []
-    hold_minutes_list: list[float] = []
-    entry_ts_ms: Optional[int] = None
-    rejected_signals = 0
-    skipped_signals: Counter = Counter()
-    total_charges_rs = 0.0
-    total_slippage_rs = 0.0
-    peak_equity = 0.0
-    max_drawdown = 0.0
-    cum_pnl = 0.0
+    trade_meta: dict = {}
 
-    def finalize_exit(raw_opt_px: float, reason: str, dt_ist: datetime, bar_ts_ms: int) -> None:
-        nonlocal entry_ts_ms, total_charges_rs, total_slippage_rs, cum_pnl
+    def opt_px(spot: float, ts_ms: int) -> float:
+        pos = strat.position
+        if pos is None:
+            raise RuntimeError("no open position to price")
+        return pricer.price(option_type=pos.option_type, strike=pos.strike, expiry=trade_meta["expiry"],
+                            entry_spot=pos.entry_spot, entry_ts_ms=trade_meta["entry_ts"], spot=spot, ts_ms=ts_ms)
+
+    def finalize(raw_px: float, reason: str, ts_ms: int, locked_tsl: bool = False) -> None:
+        nonlocal total_charges, total_slippage, realized
         pos = strat.position
         if pos is None:
             return
-        if "Profit-Jump TSL Triggered" in reason and pos.locked_profit_rs is not None:
-            fill_px = max(1.0, pos.entry_option_price + (pos.locked_profit_rs / pos.qty) - slippage_pts)
-        else:
-            fill_px = max(1.0, raw_opt_px - slippage_pts)
-
-        held_min = max(0.0, (bar_ts_ms - entry_ts_ms) / 60_000.0) if entry_ts_ms is not None else 0.0
-        charges = compute_round_trip_charges(
-            pos.entry_option_price, fill_px, pos.qty, brokerage_per_trade_rs, statutory_tax_rate
-        )
-        t = strat.close_position(fill_px, reason, dt_ist, extra_cost_rs=charges)
-        if t:
-            all_trades.append(t)
-            hold_minutes_list.append(held_min)
-            total_charges_rs += charges
-            total_slippage_rs += 2.0 * slippage_pts * pos.qty
-            cum_pnl += t.pnl_rs
-        entry_ts_ms = None
+        if locked_tsl and pos.locked_profit_rs is not None:
+            raw_px = pos.entry_option_price + pos.locked_profit_rs / max(1, pos.qty)
+        fill = max(0.05, raw_px - slippage_pts)
+        charges = round_trip_charges(pos.entry_option_price, fill, pos.qty, rates)["total_rs"]
+        dt = datetime.fromtimestamp(ts_ms / 1000, tz=IST)
+        held = (ts_ms - trade_meta["entry_ts"]) / 60_000.0
+        meta = dict(trade_meta)
+        mfe, mae, touched = pos.mfe_spot_pts, pos.mae_spot_pts, pos.target_touched
+        t = strat.close_position(fill, reason, dt, extra_cost_rs=charges)
+        if t is None:
+            return
+        total_charges += charges
+        total_slippage += 2 * slippage_pts * t.qty
+        realized += t.pnl_rs
+        trades.append({
+            "date_ist": t.date_ist, "entry_time_ist": t.entry_time_ist, "exit_time_ist": t.exit_time_ist,
+            "option_type": t.option_type, "qty": t.qty, "entry_price": t.entry_price, "exit_price": t.exit_price,
+            "charges_rs": charges, "pnl_rs": round(t.pnl_rs, 2), "exit_reason": t.exit_reason,
+            "held_min": round(held, 1), "dte": meta["dte"], "mfe_spot_pts": round(mfe, 2),
+            "mae_spot_pts": round(mae, 2), "target_touched": touched, "signal_features": meta.get("features", {}),
+        })
 
     for candle in candles:
-        dt_ist = datetime.fromtimestamp(candle.timestamp_ms / 1000.0, tz=IST)
-        day_str = dt_ist.strftime("%Y-%m-%d")
-        trading_days.add(day_str)
+        close_ts = candle.timestamp_ms + bar_ms
+        close_dt = datetime.fromtimestamp(close_ts / 1000, tz=IST)
+        day = close_dt.strftime("%Y-%m-%d")
+        trading_days.add(day)
 
-        # Reset daily P&L and halt flag at start of each trading session
-        if current_day != day_str:
-            if strat.position is not None:
-                prev_candle = strat.candles[-1] if strat.candles else candle
-                prev_dt = datetime.fromtimestamp(prev_candle.timestamp_ms / 1000.0, tz=IST)
-                held_min = max(0.0, (prev_candle.timestamp_ms - (entry_ts_ms or prev_candle.timestamp_ms)) / 60_000.0)
-                exit_px = estimate_atm_option_price(
-                    strat.position.entry_spot,
-                    prev_candle.close,
-                    strat.position.option_type,
-                    base_premium=base_premium,
-                    held_minutes=held_min,
-                    theta_pts_per_hr=theta_pts_per_hr,
-                )
-                finalize_exit(exit_px, "Session End Close", prev_dt, prev_candle.timestamp_ms)
-            current_day = day_str
+        if current_day != day:
+            if strat.position is not None:  # data gap: close at the last known bar
+                last = strat.candles[-1]
+                finalize(opt_px(last.close, last.timestamp_ms + bar_ms), "Session End Close (data gap)",
+                         last.timestamp_ms + bar_ms)
+            current_day = day
             strat.reset_daily_state()
 
-        # Simulate intra-bar adverse/favorable option price for Max Loss & optional Profit-Jump TSL
+        # Intrabar checks, pessimistic order: adverse extreme first, then favourable
         if strat.position is not None:
             pos = strat.position
-            held_min = max(0.0, (candle.timestamp_ms - (entry_ts_ms or candle.timestamp_ms)) / 60_000.0)
-            favorable_spot = candle.high if pos.option_type == "CE" else candle.low
-            adverse_spot = candle.low if pos.option_type == "CE" else candle.high
-            check_spots = (
-                (adverse_spot, favorable_spot, candle.close)
-                if config.enable_profit_jump_tsl
-                else (adverse_spot, candle.close)
-            )
-            for test_spot in check_spots:
-                opt_px = estimate_atm_option_price(
-                    pos.entry_spot,
-                    test_spot,
-                    pos.option_type,
-                    base_premium=base_premium,
-                    held_minutes=held_min,
-                    theta_pts_per_hr=theta_pts_per_hr,
-                )
-                tick_exit = strat.on_option_tick(opt_px)
-                if tick_exit:
-                    finalize_exit(opt_px, tick_exit, dt_ist, candle.timestamp_ms)
+            adverse = candle.low if pos.option_type == "CE" else candle.high
+            favourable = candle.high if pos.option_type == "CE" else candle.low
+            done = False
+            for spot in (adverse, favourable):
+                target_reason = strat.on_spot_price(spot)
+                if target_reason and spot == favourable and pos.target_spot_level is not None:
+                    finalize(opt_px(pos.target_spot_level, close_ts), target_reason, close_ts)
+                    done = True
                     break
+                tick_exit = strat.on_option_tick(opt_px(spot, close_ts))
+                if tick_exit:
+                    finalize(opt_px(spot, close_ts), tick_exit, close_ts,
+                             locked_tsl="Profit-Jump TSL Triggered" in tick_exit)
+                    done = True
+                    break
+            if not done and strat.position is not None:
+                strat.on_option_tick(opt_px(candle.close, close_ts))
 
-        # Mandatory 15:15 IST square-off
-        if strat.position is not None and dt_ist.strftime("%H:%M") >= config.square_off_ist:
-            held_min = max(0.0, (candle.timestamp_ms - (entry_ts_ms or candle.timestamp_ms)) / 60_000.0)
-            opt_px = estimate_atm_option_price(
-                strat.position.entry_spot,
-                candle.close,
-                strat.position.option_type,
-                base_premium=base_premium,
-                held_minutes=held_min,
-                theta_pts_per_hr=theta_pts_per_hr,
-            )
-            finalize_exit(opt_px, f"Auto Square-Off ({config.square_off_ist} IST)", dt_ist, candle.timestamp_ms)
-            strat.on_candle_close(candle)
-            peak_equity = max(peak_equity, cum_pnl)
-            max_drawdown = max(max_drawdown, peak_equity - cum_pnl)
-            continue
-
-        # Standard 5-min candle close evaluation
         outcome = strat.on_candle_close(candle)
-        exit_reason = outcome["exit_reason"]
-        decision = outcome["entry_decision"]
-
+        exit_reason, decision = outcome["exit_reason"], outcome["entry_decision"]
         if exit_reason and strat.position is not None:
-            held_min = max(0.0, (candle.timestamp_ms - (entry_ts_ms or candle.timestamp_ms)) / 60_000.0)
-            opt_px = estimate_atm_option_price(
-                strat.position.entry_spot,
-                candle.close,
-                strat.position.option_type,
-                base_premium=base_premium,
-                held_minutes=held_min,
-                theta_pts_per_hr=theta_pts_per_hr,
-            )
-            finalize_exit(opt_px, exit_reason, dt_ist, candle.timestamp_ms)
+            finalize(opt_px(candle.close, close_ts), exit_reason, close_ts)
 
-        if decision.action == "REJECTED":
-            rejected_signals += 1
-        elif decision.action in ("BUY_CE", "BUY_PE") and strat.position is None:
-            allowed, skip_why = strat.can_enter_new_trade(dt_ist)
-            if not allowed:
-                skipped_signals[skip_why.split("(")[0].strip()] += 1
-            elif decision.direction:
-                atm = strat.compute_atm_strike(candle.close)
-                entry_px = base_premium + slippage_pts
-                lots = strat.compute_lots(entry_px, lot_size, strat.planned_sl_pts(decision.direction, candle))
-                if lots < 1:
-                    skipped_signals["Sizing gives 0 lots"] += 1
-                qty = lots * lot_size
-                if lots >= 1:
-                    strat.open_position(
-                        option_type=decision.direction,
-                        symbol=f"NIFTY_{atm}{decision.direction}",
-                        instrument_id=atm,
-                        strike=atm,
-                        qty=qty,
-                        lots=lots,
-                        entry_option_price=entry_px,
-                        signal_candle=candle,
-                        quality_score=decision.quality_score,
-                        now_ist=dt_ist,
-                    )
-                    entry_ts_ms = candle.timestamp_ms
+        # Square-off at the close of the bar ending at/after 15:15 (live squares off at the 15:15 tick)
+        if strat.position is not None and close_dt.strftime("%H:%M") >= config.square_off_ist:
+            finalize(opt_px(candle.close, close_ts), f"Auto Square-Off ({config.square_off_ist} IST)", close_ts)
 
-        peak_equity = max(peak_equity, cum_pnl)
-        max_drawdown = max(max_drawdown, peak_equity - cum_pnl)
+        if decision.direction is not None:
+            outcome_label: Optional[str] = None
+            if decision.action == "REJECTED":
+                rejected_signals += 1
+                outcome_label = "REJECTED"
+            elif decision.action in ("BUY_CE", "BUY_PE"):
+                if strat.position is not None:
+                    outcome_label = "SKIPPED: position already open"
+                else:
+                    allowed, why = strat.can_enter_new_trade(close_dt)
+                    if not allowed:
+                        skipped[why.split("(")[0].strip()] += 1
+                        outcome_label = f"SKIPPED: {why}"
+                    else:
+                        atm = strat.compute_atm_strike(candle.close)
+                        expiry = select_expiry(close_dt, config)
+                        trade_meta = {"entry_ts": close_ts, "expiry": expiry,
+                                      "dte": (expiry - close_dt.date()).days, "features": decision.features}
+                        model_px = pricer.price(option_type=decision.direction, strike=atm, expiry=expiry,
+                                                entry_spot=candle.close, entry_ts_ms=close_ts,
+                                                spot=candle.close, ts_ms=close_ts)
+                        entry_px = model_px + slippage_pts
+                        lots = strat.compute_lots(entry_px, lot_size, strat.planned_sl_pts(decision.direction, candle))
+                        if lots < 1:
+                            skipped["Sizing gives 0 lots"] += 1
+                            outcome_label = "SKIPPED: sizing gives 0 lots"
+                        else:
+                            strat.open_position(
+                                option_type=decision.direction, symbol=f"NIFTY_{atm}{decision.direction}",
+                                instrument_id=atm, strike=atm, qty=lots * lot_size, lots=lots,
+                                entry_option_price=entry_px, signal_candle=candle,
+                                quality_score=decision.quality_score, now_ist=close_dt,
+                            )
+                            outcome_label = f"TAKEN: trade {strat.trade_counter}"
+            if on_decision is not None:
+                rec = decision.to_dict()
+                rec.update({"date_ist": day, "decided_at_ist": close_dt.strftime("%H:%M"),
+                            "outcome": outcome_label, "features": decision.features, "bar": candle.to_dict()})
+                on_decision(rec)
 
-    # Close any open trade at the end of the dataset so no position is silently dropped
+        unreal = strat.position.unrealized_pnl_rs if strat.position is not None else 0.0
+        equity = realized + unreal
+        mtm_peak = max(mtm_peak, equity)
+        mtm_dd = max(mtm_dd, mtm_peak - equity)
+
     if strat.position is not None and candles:
-        last_candle = candles[-1]
-        last_dt = datetime.fromtimestamp(last_candle.timestamp_ms / 1000.0, tz=IST)
-        held_min = max(0.0, (last_candle.timestamp_ms - (entry_ts_ms or last_candle.timestamp_ms)) / 60_000.0)
-        opt_px = estimate_atm_option_price(
-            strat.position.entry_spot,
-            last_candle.close,
-            strat.position.option_type,
-            base_premium=base_premium,
-            held_minutes=held_min,
-            theta_pts_per_hr=theta_pts_per_hr,
-        )
-        finalize_exit(opt_px, "End of Dataset Close", last_dt, last_candle.timestamp_ms)
-        peak_equity = max(peak_equity, cum_pnl)
-        max_drawdown = max(max_drawdown, peak_equity - cum_pnl)
+        last = candles[-1]
+        finalize(opt_px(last.close, last.timestamp_ms + bar_ms), "End of Dataset Close", last.timestamp_ms + bar_ms)
 
-    total_trades = len(all_trades)
-    wins = [t for t in all_trades if t.pnl_rs > 0]
-    losses = [t for t in all_trades if t.pnl_rs <= 0]
-    net_pnl = sum(t.pnl_rs for t in all_trades)
-    gross_before_costs = net_pnl + total_charges_rs + total_slippage_rs
-    gross_profit = sum(t.pnl_rs for t in wins)
-    gross_loss = abs(sum(t.pnl_rs for t in losses))
-    win_rate = (len(wins) / total_trades * 100.0) if total_trades else 0.0
-    profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else float("inf") if gross_profit > 0 else 0.0
-    exit_counts = Counter(t.exit_reason.split("(")[0].strip() for t in all_trades)
-
-    streak = max_losing_streak = 0
-    for t in all_trades:
-        if t.pnl_rs <= 0:
-            streak += 1
-            max_losing_streak = max(max_losing_streak, streak)
-        else:
-            streak = 0
-
-    return {
+    summary = summarize(trades, "all")
+    net = summary["net_pnl_rs"]
+    summary.update({
+        "pricing_model": pricer.mode,
         "candles_processed": len(candles),
         "trading_days": len(trading_days),
-        "total_trades": total_trades,
+        "total_trades": len(trades),
         "rejected_low_quality": rejected_signals,
-        "wins": len(wins),
-        "losses": len(losses),
-        "win_rate_pct": round(win_rate, 2),
-        "gross_before_costs_rs": round(gross_before_costs, 2),
-        "total_slippage_rs": round(total_slippage_rs, 2),
-        "total_charges_rs": round(total_charges_rs, 2),
-        "net_pnl_rs": round(net_pnl, 2),
-        "expectancy_per_trade_rs": round(net_pnl / total_trades, 2) if total_trades else 0.0,
-        "avg_win_rs": round(gross_profit / len(wins), 2) if wins else 0.0,
-        "avg_loss_rs": round(-gross_loss / len(losses), 2) if losses else 0.0,
-        "profit_factor": round(profit_factor, 2) if profit_factor != float("inf") else "INF",
-        "max_drawdown_rs": round(max_drawdown, 2),
-        "max_losing_streak": max_losing_streak,
-        "avg_hold_minutes": round(sum(hold_minutes_list) / len(hold_minutes_list), 1) if hold_minutes_list else 0.0,
-        "skip_breakdown": dict(skipped_signals),
-        "exit_breakdown": dict(exit_counts),
-    }
+        "wins": sum(1 for t in trades if t["pnl_rs"] > 0),
+        "losses": sum(1 for t in trades if t["pnl_rs"] <= 0),
+        "gross_before_costs_rs": round(net + total_charges + total_slippage, 2),
+        "total_slippage_rs": round(total_slippage, 2),
+        "total_charges_rs": round(total_charges, 2),
+        "expectancy_per_trade_rs": summary["expectancy_rs"],
+        "max_drawdown_rs": round(mtm_dd, 2),
+        "avg_hold_minutes": round(sum(t["held_min"] for t in trades) / len(trades), 1) if trades else 0.0,
+        "skip_breakdown": dict(skipped),
+        "exit_breakdown": dict(Counter(t["exit_reason"].split("(")[0].strip() for t in trades)),
+        "trades_detail": trades,
+    })
+    return summary
+
+
+def split_report(trades: list[dict], split_date: Optional[str], folds: int) -> list[dict]:
+    reports = []
+    if split_date:
+        reports.append(summarize([t for t in trades if t["date_ist"] < split_date], f"in-sample (< {split_date})"))
+        reports.append(summarize([t for t in trades if t["date_ist"] >= split_date], f"out-of-sample (>= {split_date})"))
+    if folds and folds > 1 and trades:
+        days = sorted({t["date_ist"] for t in trades})
+        size = math.ceil(len(days) / folds)
+        for i in range(folds):
+            chunk = days[i * size:(i + 1) * size]
+            if chunk:
+                sel = [t for t in trades if chunk[0] <= t["date_ist"] <= chunk[-1]]
+                reports.append(summarize(sel, f"fold {i + 1}: {chunk[0]}..{chunk[-1]}"))
+    return reports
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Backtest Sahi EMA 22/44 Sniper Bot on historical 5m NIFTY50 data.")
-    parser.add_argument("--source", choices=("csv", "sahi"), default="csv")
-    parser.add_argument("--csv", help="Path to 5-min NIFTY50 OHLC CSV file.")
-    parser.add_argument("--days", type=int, default=30, help="Days of history to fetch from Sahi API.")
-    parser.add_argument("--lots", type=int, default=1)
-    parser.add_argument("--max-loss", type=float, default=5000.0)
-    parser.add_argument("--min-quality", type=int, default=100)
-    parser.add_argument("--no-ema44-slope", action="store_true", help="Disable EMA 44 trend slope filter.")
-    parser.add_argument("--no-atr-filter", action="store_true", help="Disable Anti-FOMO candle/ATR cap filter.")
-    parser.add_argument("--max-atr-mult", type=float, default=1.60, help="Max candle range / ATR(14) multiple.")
-    parser.add_argument("--no-adx-filter", action="store_true", help="Disable ADX(14) trend regime filter.")
-    parser.add_argument("--min-adx", type=float, default=18.0, help="Minimum ADX(14) required to trade.")
-    parser.add_argument("--skip-midday", action="store_true", help="Enable midday 13:00-13:59 chop skip.")
-    parser.add_argument("--cooldown", type=int, default=6, help="Bars cooldown after a losing trade (0=off).")
-    parser.add_argument("--max-losses-day", type=int, default=2, help="Max losing trades per day (0=unlimited).")
-    parser.add_argument("--ema22-trail", action="store_true", help="Enable optional 5m EMA 22 close trail exit.")
-    parser.add_argument("--profit-jump-tsl", action="store_true", help="Enable optional Profit-Jump TSL.")
-    parser.add_argument("--jump-step", type=float, default=1000.0)
-    parser.add_argument("--lock-gap", type=float, default=500.0)
-    parser.add_argument("--theta-pts-hr", type=float, default=2.5, help="Estimated ATM option theta decay (pts/hour).")
-    parser.add_argument("--slippage", type=float, default=1.0, help="Slippage in option pts per side.")
-    args = parser.parse_args()
+    p = argparse.ArgumentParser(description="Backtest the EMA 22/44 bot on historical 5-min NIFTY 50 data.")
+    p.add_argument("--source", choices=("csv", "sahi"), default="csv")
+    p.add_argument("--csv", help="5-min NIFTY 50 OHLC CSV (bar start timestamps, IST).")
+    p.add_argument("--days", type=int, default=30, help="Days of history to fetch from Sahi.")
+    p.add_argument("--pricing", choices=("bs", "legacy"), default="bs")
+    p.add_argument("--iv", type=float, default=0.13, help="Constant implied vol for --pricing bs (0.13 = 13%%).")
+    p.add_argument("--vix-csv", help="India VIX CSV (timestamp, close) used as IV instead of --iv.")
+    p.add_argument("--slippage", type=float, default=1.0, help="Slippage in option points per side.")
+    p.add_argument("--theta-pts-hr", type=float, default=2.5, help="Legacy model only.")
+    p.add_argument("--split-date", help="YYYY-MM-DD: in-sample before, out-of-sample from this date.")
+    p.add_argument("--folds", type=int, default=0, help="Chronological walk-forward periods to report.")
+    p.add_argument("--trades-out", help="Write per-trade CSV here.")
+    p.add_argument("--decisions-out", help="Write per-crossover JSONL here (shadow filter analysis).")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="Override any BotConfig field, e.g. --set enable_extension_filter=true")
+    args = p.parse_args()
 
     cfg = BotConfig(
         mode="PAPER",
@@ -376,47 +443,58 @@ def main() -> None:
         sahi_key_id=os.getenv("SAHI_KEY_ID", ""),
         sahi_secret=os.getenv("SAHI_SECRET", ""),
         sahi_totp_secret=os.getenv("SAHI_TOTP_SECRET", ""),
-        lots=args.lots,
-        max_daily_loss_rs=args.max_loss,
-        enable_ema22_trail=args.ema22_trail,
-        enable_profit_jump_tsl=args.profit_jump_tsl,
-        profit_jump_step_rs=args.jump_step,
-        profit_lock_gap_rs=args.lock_gap,
-        min_quality_score=args.min_quality,
-        require_ema44_slope=not args.no_ema44_slope,
-        enable_max_candle_atr_filter=not args.no_atr_filter,
-        max_candle_atr_mult=args.max_atr_mult,
-        enable_adx_filter=not args.no_adx_filter,
-        min_adx=args.min_adx,
-        enable_midday_skip=args.skip_midday,
-        cooldown_bars_after_loss=args.cooldown,
-        max_losses_per_day=args.max_losses_day,
     )
+    from app import _coerce_like  # same type coercion as the dashboard
+
+    for item in args.set:
+        key, _, value = item.partition("=")
+        if not hasattr(cfg, key):
+            raise SystemExit(f"Unknown config field: {key}")
+        cfg = replace(cfg, **{key: _coerce_like(getattr(cfg, key), value)})
+    errors = cfg.validate()
+    if errors:
+        raise SystemExit(" | ".join(errors))
 
     if args.source == "sahi":
+        from sahi_client import SahiBrokerAdapter
+
         broker = SahiBrokerAdapter(cfg)
         broker.connect()
-        assert broker.nifty_instrument_id is not None
+        if broker.nifty_instrument_id is None:
+            raise SystemExit("NIFTY 50 instrument not found")
         candles = broker.fetch_historical_candles(broker.nifty_instrument_id, days=args.days)
     else:
         if not args.csv:
             raise SystemExit("Provide --csv path/to/nifty_5m.csv or use --source sahi")
         candles = load_candles_from_csv(args.csv)
 
-    summary = run_backtest(
-        candles,
-        cfg,
-        slippage_pts=args.slippage,
-        theta_pts_per_hr=args.theta_pts_hr,
-    )
-    mode_label = (
-        f"EMA22Trail={'ON' if cfg.enable_ema22_trail else 'OFF'} | "
-        f"TSL={'ON' if cfg.enable_profit_jump_tsl else 'OFF'} | "
-        f"Theta={args.theta_pts_hr} pts/hr | Slip={args.slippage} pt/side"
-    )
-    print(f"\n=== Sahi EMA 22/44 Sniper Backtest ({mode_label}) ===")
+    pricer = OptionPricer(cfg, mode=args.pricing, iv=args.iv,
+                          vix=load_vix_series(args.vix_csv) if args.vix_csv else None,
+                          theta_pts_per_hr=args.theta_pts_hr)
+    decisions: list[dict] = []
+    summary = run_backtest(candles, cfg, slippage_pts=args.slippage, pricer=pricer,
+                           on_decision=decisions.append if args.decisions_out else None)
+    trades = summary.pop("trades_detail")
+
+    print(f"\n=== EMA 22/44 backtest | pricing={args.pricing} iv={args.iv} slip={args.slippage} pt/side ===")
+    print("NOTE: option premiums are modelled, not market prices.")
     for k, v in summary.items():
-        print(f"  {k:24s}: {v}")
+        print(f"  {k:26s}: {v}")
+    for rep in split_report(trades, args.split_date, args.folds):
+        print(f"\n--- {rep.pop('label')} ---")
+        for k, v in rep.items():
+            print(f"  {k:26s}: {v}")
+
+    if args.trades_out:
+        cols = [k for k in (trades[0].keys() if trades else []) if k != "signal_features"]
+        with open(args.trades_out, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(trades)
+    if args.decisions_out:
+        with open(args.decisions_out, "w", encoding="utf-8") as f:
+            for rec in decisions:
+                f.write(json.dumps(rec, default=str) + "\n")
 
 
 if __name__ == "__main__":

@@ -333,6 +333,7 @@ class EMASniperStrategy:
         self.realized_pnl_rs: float = 0.0
         self.trade_counter: int = 0
         self.day_losses: int = 0
+        self.day_trades: int = 0
         self.last_loss_ts_ms: Optional[int] = None
         self.halted_reason: Optional[str] = None
         self.last_decision: Optional[SignalDecision] = None
@@ -340,6 +341,7 @@ class EMASniperStrategy:
     def reset_daily_state(self) -> None:
         self.realized_pnl_rs = 0.0
         self.day_losses = 0
+        self.day_trades = 0
         self.last_loss_ts_ms = None
         self.halted_reason = None
 
@@ -706,7 +708,7 @@ class EMASniperStrategy:
         if self.total_daily_pnl_rs <= -abs(self.config.max_daily_loss_rs):
             self.halted_reason = f"Max daily loss ₹{self.config.max_daily_loss_rs:,.0f} reached."
             return False, self.halted_reason
-        if self.config.max_trades_per_day > 0 and len(self.closed_trades) >= self.config.max_trades_per_day:
+        if self.config.max_trades_per_day > 0 and self.day_trades >= self.config.max_trades_per_day:
             return False, f"Max trades/day ({self.config.max_trades_per_day}) reached."
         if self.config.max_losses_per_day > 0 and self.day_losses >= self.config.max_losses_per_day:
             return False, f"Max losses/day ({self.config.max_losses_per_day}) reached."
@@ -747,6 +749,7 @@ class EMASniperStrategy:
         broker_order_id: Optional[str] = None,
     ) -> ActivePosition:
         self.trade_counter += 1
+        self.day_trades += 1
         sl_level = (
             signal_candle.low - self.config.sl_buffer_pts
             if option_type == "CE"

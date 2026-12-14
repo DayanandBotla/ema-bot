@@ -94,6 +94,7 @@ class BotRuntime:
                     "realized_pnl_rs": self.strategy.realized_pnl_rs,
                     "trade_counter": self.strategy.trade_counter,
                     "day_losses": self.strategy.day_losses,
+                    "day_trades": self.strategy.day_trades,
                     "last_loss_ts_ms": self.strategy.last_loss_ts_ms,
                     "halted_reason": self.strategy.halted_reason,
                     "active_contract": self._active_contract,
@@ -157,6 +158,11 @@ class BotRuntime:
             ]
             pos_data = data.get("position")
             self.strategy.position = ActivePosition(**pos_data) if pos_data else None
+            self.strategy.day_trades = int(
+                data.get("day_trades")
+                if data.get("day_trades") is not None
+                else len(self.strategy.closed_trades) + (1 if self.strategy.position else 0)
+            )
             if self.strategy.position or self.strategy.closed_trades:
                 self.log_event(
                     "INFO",

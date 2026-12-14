@@ -112,3 +112,22 @@ class TestServerResponsiveness(unittest.TestCase):
                 t.join(timeout=5)
         self.assertEqual(res.status_code, 200)
         self.assertLess(elapsed, 1.0)
+
+
+class TestConfigUpdate(unittest.TestCase):
+    def test_invalid_payload_leaves_config_untouched_and_types_are_coerced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = BotRuntime(state_path=Path(tmp) / "s.json")
+            before = rt.config
+            with self.assertRaises(ValueError):
+                rt.update_config({"mode": "LIVE", "lots": "abc"})
+            self.assertIs(rt.config, before)
+            self.assertEqual(rt.config.mode, "PAPER")
+            with self.assertRaises(ValueError):
+                rt.update_config({"mode": "LIVE", "feed_source": "SIMULATOR"})  # fails validate()
+            self.assertEqual(rt.config.mode, "PAPER")
+            cfg = rt.update_config({"lots": "3", "enable_adx_filter": "false", "min_adx": "20"})
+            self.assertEqual(cfg.lots, 3)
+            self.assertIs(cfg.enable_adx_filter, False)
+            self.assertEqual(cfg.min_adx, 20.0)
+            self.assertIs(rt.strategy.config, cfg)

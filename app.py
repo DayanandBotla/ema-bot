@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -33,6 +34,33 @@ logging.basicConfig(
 logger = logging.getLogger("sahi_sniper.app")
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def _coerce_like(current: Any, value: Any) -> Any:
+    """Coerces a JSON value to the type of the existing config field."""
+    if isinstance(current, bool):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().lower() in ("true", "1", "yes", "on", "false", "0", "no", "off"):
+            return value.strip().lower() in ("true", "1", "yes", "on")
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return bool(value)
+        raise ValueError("expected a boolean")
+    if isinstance(current, int):
+        f = float(value)
+        if not f.is_integer():
+            raise ValueError("expected a whole number")
+        return int(f)
+    if isinstance(current, float):
+        f = float(value)
+        if f != f or f in (float("inf"), float("-inf")):
+            raise ValueError("expected a finite number")
+        return f
+    if isinstance(current, str):
+        if not isinstance(value, str):
+            raise ValueError("expected text")
+        return value
+    return value
 
 
 class ExitDeferred(RuntimeError):
@@ -187,18 +215,25 @@ class BotRuntime:
         logger.info("[%s] %s", level, message)
 
     def update_config(self, payload: dict[str, Any]) -> BotConfig:
+        """Validates a copy with coerced types and swaps it in only if valid (never half-applied)."""
         with self._lock:
             if self.running:
                 raise ValueError("Stop the bot before modifying settings.")
+            candidate = dataclasses.replace(self.config)
+            errors: list[str] = []
             for key, value in payload.items():
-                if not hasattr(self.config, key):
+                if not hasattr(candidate, key):
                     continue
                 if key in ("sahi_secret", "sahi_totp_secret") and isinstance(value, str) and "••" in value:
                     continue
-                setattr(self.config, key, value)
-            errors = self.config.validate()
+                try:
+                    setattr(candidate, key, _coerce_like(getattr(candidate, key), value))
+                except (TypeError, ValueError):
+                    errors.append(f"{key}: invalid value {value!r}")
+            errors.extend(candidate.validate())
             if errors:
                 raise ValueError(" | ".join(errors))
+            self.config = candidate
             self.strategy.config = self.config
             return self.config
 

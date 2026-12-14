@@ -2,5 +2,6 @@
 __pycache__/
 *.pyc
 .venv/
-bot_state.json
+bot_state*.json
+bot_state*.tmp
 *.log

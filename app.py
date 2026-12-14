@@ -94,19 +94,42 @@ class BotRuntime:
                     "position": asdict(self.strategy.position) if self.strategy.position else None,
                     "closed_trades": [asdict(t) for t in self.strategy.closed_trades],
                 }
-            tmp_path = self._state_path.with_suffix(".tmp")
+            path = self._state_file()
+            tmp_path = path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            tmp_path.replace(self._state_path)
+            tmp_path.replace(path)
         except Exception as exc:
-            logger.warning("Failed to persist state to %s: %s", self._state_path, exc)
+            self.log_event("ERROR", f"Failed to persist state to {self._state_file()}: {exc}")
+
+    def _state_file(self, mode: Optional[str] = None, feed: Optional[str] = None) -> Path:
+        """One state file per mode+feed, so a PAPER run can never overwrite LIVE state."""
+        mode = (mode or self.config.mode).lower()
+        feed = (feed or self.config.feed_source).lower()
+        base = self._state_path
+        return base.with_name(f"{base.stem}_{mode}_{feed}{base.suffix or '.json'}")
+
+    def _live_open_position_today(self) -> Optional[str]:
+        """Symbol of a LIVE position recorded today (per-mode file or legacy shared file), if any."""
+        today = datetime.now(IST).strftime("%Y-%m-%d")
+        for path in (self._state_file("LIVE", "SAHI"), self._state_path):
+            try:
+                if not path.exists():
+                    continue
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if data.get("date_ist") == today and data.get("mode") == "LIVE" and data.get("position"):
+                return str(data["position"].get("symbol") or "unknown")
+        return None
 
     def _load_persisted_state(self) -> None:
-        if not self._state_path.exists():
+        path = self._state_file()
+        if not path.exists():
             return
         try:
-            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:
-            logger.warning("Could not read state file %s: %s", self._state_path, exc)
+            self.log_event("ERROR", f"Could not read state file {path}: {exc}")
             return
         today = datetime.now(IST).strftime("%Y-%m-%d")
         if data.get("date_ist") != today:
@@ -174,6 +197,13 @@ class BotRuntime:
             errors = self.config.validate()
             if errors:
                 raise ValueError(" | ".join(errors))
+            if self.config.mode != "LIVE":
+                live_symbol = self._live_open_position_today()
+                if live_symbol:
+                    raise ValueError(
+                        f"A LIVE position ({live_symbol}) is recorded for today. Start in LIVE mode so the bot "
+                        "reconciles and manages it, or flatten it at the broker and delete the LIVE state file."
+                    )
 
             self.strategy = EMASniperStrategy(self.config)
             self._load_persisted_state()
@@ -321,13 +351,8 @@ class BotRuntime:
                             "WARN",
                             "0 historical candles returned from Sahi; bot will warm up live (~46 five-min bars) before trading.",
                         )
-                    open_pos = self.strategy.position
-                    if open_pos is not None:
-                        live_positions = broker.get_positions_safe()
-                        self.log_event(
-                            "WARN",
-                            f"Reconciling restored position {open_pos.symbol} against {len(live_positions)} broker position(s).",
-                        )
+                if self.config.mode == "LIVE":
+                    self._reconcile_with_broker(broker)
 
                 def on_tick(iid: int, ltp: float, ts_ms: int) -> None:
                     if self._stop_event.is_set():
@@ -356,6 +381,60 @@ class BotRuntime:
             if self._stop_event.wait(backoff):
                 break
             backoff = min(30.0, backoff * 2.0)
+
+    def _reconcile_with_broker(self, broker: SahiBrokerAdapter) -> None:
+        """
+        LIVE start/reconnect: make the bot's view of the position match the broker's.
+        Unknown broker state halts new entries rather than guessing.
+        """
+        now_ist = datetime.now(IST)
+        with self._lock:
+            pos = self.strategy.position
+        if pos is not None:
+            net = broker.get_net_qty(pos.symbol)
+            if net is None:
+                with self._lock:
+                    self.strategy.halted_reason = f"Cannot verify restored position {pos.symbol} at broker; entries halted."
+                self.log_event("ERROR", self.strategy.halted_reason, now_ist)
+            elif net <= 0:
+                sl = broker.cancel_and_confirm(pos.catastrophe_sl_order_id) if pos.catastrophe_sl_order_id else None
+                px = pos.current_option_price
+                if sl and sl.get("filled_qty") and sl.get("avg_price"):
+                    px = sl["avg_price"]
+                with self._lock:
+                    trade = self.strategy.close_position(px, "Reconciled: broker shows flat", now_ist)
+                    self._save_state()
+                self.log_event(
+                    "WARN",
+                    f"Restored position {pos.symbol} is flat at broker; booked at ₹{px:.2f} (approximate).",
+                    now_ist,
+                )
+                if trade:
+                    self._journal_trade(trade)
+            else:
+                if net != pos.qty:
+                    self.log_event("WARN", f"Position qty mismatch {pos.symbol}: bot {pos.qty}, broker {net}; adopting broker.", now_ist)
+                    with self._lock:
+                        pos.qty = net
+                        self._save_state()
+                if pos.catastrophe_sl_order_id:
+                    detail = broker.get_order_detail_safe(pos.catastrophe_sl_order_id) or {}
+                    if detail.get("status") in ("Rejected", "Cancelled"):
+                        self.log_event("ERROR", f"Catastrophe SL for {pos.symbol} is {detail.get('status')}; position has no broker SL.", now_ist)
+                self.log_event("INFO", f"Reconciled restored position {pos.symbol}: broker net qty {net}.", now_ist)
+        else:
+            rows = broker.list_open_option_positions()
+            if rows is None:
+                self.log_event("WARN", "Could not read broker positions to check for untracked NIFTY positions.", now_ist)
+            elif rows:
+                syms = ", ".join(f"{r.get('symbol')}:{r.get('net_qty')}" for r in rows)
+                with self._lock:
+                    self.strategy.halted_reason = f"Untracked broker NIFTY position(s) {syms}; entries halted."
+                self.log_event("ERROR", self.strategy.halted_reason, now_ist)
+
+    def _journal_trade(self, trade: ClosedTrade) -> None:
+        """Hook for the durable trade journal (no-op until the journal is wired in)."""
+        return None
 
     def _handle_spot_tick(self, spot: float, ts_ms: int, now_ist: datetime) -> None:
         with self._lock:

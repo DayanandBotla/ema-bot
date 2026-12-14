@@ -1,0 +1,86 @@
+import json
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from app import BotRuntime
+from config import BotConfig
+from strategy import EMASniperStrategy, IST
+from tests.test_strategy import make_candle
+
+
+def _open(rt, qty=65):
+    now = datetime.now(IST).replace(hour=11, minute=0, second=0, microsecond=0)
+    pos = rt.strategy.open_position(
+        option_type="CE", symbol="NIFTY_25950CE", instrument_id=555, strike=25950,
+        qty=qty, lots=qty // 65, entry_option_price=160.0, signal_candle=make_candle(1, 25900, 25930, 25895, 25925),
+        quality_score=100, now_ist=now, broker_order_id="BUY1",
+    )
+    return pos
+
+
+class TestStateFiles(unittest.TestCase):
+    def test_paper_cannot_overwrite_or_start_over_live_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "bot_state.json"
+            live = BotRuntime(state_path=base)
+            live.config = BotConfig(mode="LIVE", feed_source="SAHI", sahi_key_id="pk", sahi_secret="sk")
+            live.strategy = EMASniperStrategy(live.config)
+            _open(live)
+            live._save_state()
+            live_file = Path(tmp) / "bot_state_live_sahi.json"
+            self.assertTrue(live_file.exists())
+
+            paper = BotRuntime(state_path=base)  # defaults to PAPER
+            paper._save_state()
+            self.assertTrue(json.loads(live_file.read_text())["position"])  # untouched
+            with self.assertRaises(ValueError) as ctx:
+                paper.start()
+            self.assertIn("LIVE position", str(ctx.exception))
+            self.assertFalse(paper.running)
+
+
+class TestBrokerReconciliation(unittest.TestCase):
+    def _live(self, tmp):
+        rt = BotRuntime(state_path=Path(tmp) / "s.json")
+        rt.config = BotConfig(mode="LIVE", feed_source="SAHI", sahi_key_id="pk", sahi_secret="sk")
+        rt.strategy = EMASniperStrategy(rt.config)
+        return rt
+
+    def test_restored_position_flat_at_broker_is_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = self._live(tmp)
+            _open(rt)
+            broker = MagicMock()
+            broker.get_net_qty.return_value = 0
+            rt._reconcile_with_broker(broker)
+            self.assertIsNone(rt.strategy.position)
+            self.assertEqual(len(rt.strategy.closed_trades), 1)
+
+    def test_qty_mismatch_adopts_broker_and_unknown_halts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = self._live(tmp)
+            _open(rt, qty=130)
+            broker = MagicMock()
+            broker.get_net_qty.return_value = 65
+            broker.get_order_detail_safe.return_value = {"status": "Open"}
+            rt._reconcile_with_broker(broker)
+            self.assertEqual(rt.strategy.position.qty, 65)
+
+            broker.get_net_qty.return_value = None
+            rt._reconcile_with_broker(broker)
+            self.assertIn("Cannot verify", rt.strategy.halted_reason)
+
+    def test_untracked_broker_position_halts_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = self._live(tmp)
+            broker = MagicMock()
+            broker.list_open_option_positions.return_value = [{"symbol": "NIFTY_26000PE", "net_qty": 65}]
+            rt._reconcile_with_broker(broker)
+            self.assertIn("Untracked", rt.strategy.halted_reason)
+
+
+if __name__ == "__main__":
+    unittest.main()

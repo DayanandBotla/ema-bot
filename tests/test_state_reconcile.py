@@ -131,3 +131,20 @@ class TestConfigUpdate(unittest.TestCase):
             self.assertIs(cfg.enable_adx_filter, False)
             self.assertEqual(cfg.min_adx, 20.0)
             self.assertIs(rt.strategy.config, cfg)
+
+
+class TestConnectFailures(unittest.TestCase):
+    def test_repeated_connect_failures_stop_the_loop(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = BotRuntime(state_path=Path(tmp) / "s.json")
+            rt.config = BotConfig(mode="PAPER", feed_source="SAHI", sahi_key_id="pk", sahi_secret="sk",
+                                  max_connect_failures=3)
+            rt.running = True
+            with patch("app.SahiBrokerAdapter") as cls, patch.object(rt._stop_event, "wait", return_value=False):
+                cls.return_value.connect.side_effect = RuntimeError("401")
+                rt._run_sahi_loop()
+            self.assertEqual(cls.return_value.connect.call_count, 3)
+            self.assertFalse(rt.running)
+        self.assertEqual(BotConfig(market_holidays="2026-12-25, 2027-01-26").holiday_set(), {"2026-12-25", "2027-01-26"})
+        self.assertTrue(BotConfig(market_holidays="25-12-2026").validate())

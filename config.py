@@ -91,6 +91,13 @@ class BotConfig:
     entry_end_ist: str = "14:45"
     square_off_ist: str = "15:15"
     use_next_expiry_after_1300: bool = True
+    # NSE trading holidays, comma-separated YYYY-MM-DD (watchdog stays quiet; expiry calendar shifts)
+    market_holidays: str = ""
+    # Stop after this many consecutive Sahi connect failures (0 = retry forever)
+    max_connect_failures: int = 10
+
+    def holiday_set(self) -> set[str]:
+        return {d.strip() for d in self.market_holidays.split(",") if d.strip()}
 
     def to_public_dict(self) -> dict:
         data = asdict(self)
@@ -153,6 +160,11 @@ class BotConfig:
         if hhmm_re.match(self.entry_start_ist) and hhmm_re.match(self.entry_end_ist) and hhmm_re.match(self.square_off_ist):
             if not (self.entry_start_ist < self.entry_end_ist <= self.square_off_ist):
                 errors.append("Session times must satisfy entry_start_ist < entry_end_ist <= square_off_ist.")
+        for d in self.holiday_set():
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+                errors.append(f"market_holidays entry '{d}' must be YYYY-MM-DD.")
+        if self.max_connect_failures < 0:
+            errors.append("max_connect_failures cannot be negative.")
         if self.mode == "LIVE" and self.feed_source != "SAHI":
             errors.append("LIVE mode requires feed_source='SAHI'.")
         if self.feed_source == "SAHI" and (not self.sahi_key_id or not self.sahi_secret):

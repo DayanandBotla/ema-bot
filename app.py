@@ -352,6 +352,8 @@ class BotRuntime:
             hhmm = now_ist.strftime("%H:%M")
             if not ("09:15" <= hhmm <= "15:30"):
                 continue
+            if now_ist.weekday() >= 5 or now_ist.strftime("%Y-%m-%d") in self.config.holiday_set():
+                continue  # market closed: no ticks expected, don't force reconnects
             with self._lock:
                 elapsed = time.monotonic() - self._last_tick_monotonic
                 has_pos = self.strategy.position is not None
@@ -376,13 +378,27 @@ class BotRuntime:
 
     def _run_sahi_loop(self) -> None:
         backoff = 2.0
+        connect_failures = 0
         while not self._stop_event.is_set():
             try:
                 broker = SahiBrokerAdapter(self.config)
                 self.broker = broker
                 with self._lock:
                     self.aggregator.mark_gap()
-                profile = broker.connect()
+                try:
+                    profile = broker.connect()
+                except Exception:
+                    connect_failures += 1
+                    if self.config.max_connect_failures > 0 and connect_failures >= self.config.max_connect_failures:
+                        self.log_event(
+                            "ERROR",
+                            f"Sahi connect failed {connect_failures} times in a row (bad credentials, TOTP, or IP "
+                            "whitelist?). Stopping instead of retrying forever.",
+                        )
+                        self.stop("Repeated Sahi connection failures")
+                        return
+                    raise
+                connect_failures = 0
                 self.log_event("INFO", f"Authenticated with Sahi API ({profile.get('name', 'Account')}).")
 
                 if broker.nifty_instrument_id is None:

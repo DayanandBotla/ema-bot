@@ -51,6 +51,9 @@ class BotConfig:
     enable_max_candle_atr_filter: bool = True   # Anti-FOMO: reject crossover spikes > mult * ATR
     max_candle_atr_mult: float = 1.60
     atr_period: int = 14
+    # Exclude the overnight gap from true range on each session's first bar (affects ATR and ADX).
+    # Off by default: it changes existing filter values and has not been measured.
+    session_aware_atr: bool = False
     enable_adx_filter: bool = True              # No-trade chop filter: require ADX >= min_adx
     min_adx: float = 18.0
     adx_period: int = 14

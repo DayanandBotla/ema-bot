@@ -69,3 +69,15 @@ class TestPartialBars(unittest.TestCase):
             rt._process_closed_candle(bar, datetime(2026, 12, 11, 10, 35, tzinfo=IST))
             self.assertIs(seen[0], repaired)
             rt._execute_entry.assert_called_once()
+
+
+class TestSessionAwareAtr(unittest.TestCase):
+    def test_overnight_gap_excluded_only_when_enabled(self):
+        from strategy import compute_atr_series
+        day1 = 1765425000000 - 19_800_000 + 86_400_000  # some bar; exact time irrelevant
+        bars = [Candle(day1 + i * 300000, 100, 102, 98, 100) for i in range(20)]
+        gap = Candle(day1 + 86_400_000, 200, 202, 198, 200)  # next day, +100 pt gap
+        plain = compute_atr_series(bars + [gap], 14)[-1]
+        aware = compute_atr_series(bars + [gap], 14, session_aware=True)[-1]
+        self.assertGreater(plain, 9.0)
+        self.assertAlmostEqual(aware, 4.0)

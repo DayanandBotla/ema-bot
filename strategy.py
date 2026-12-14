@@ -202,7 +202,18 @@ def compute_ema_series(closes: list[float], period: int) -> list[Optional[float]
     return result
 
 
-def compute_atr_series(candles: list[Candle], period: int = 14) -> list[Optional[float]]:
+def _ist_day(ts_ms: int) -> int:
+    return (ts_ms + 19_800_000) // 86_400_000
+
+
+def _true_range(c: Candle, p: Candle, session_aware: bool) -> float:
+    """True range; with session_aware the overnight gap is excluded on a session's first bar."""
+    if session_aware and _ist_day(c.timestamp_ms) != _ist_day(p.timestamp_ms):
+        return c.range_pts
+    return max(c.range_pts, abs(c.high - p.close), abs(c.low - p.close))
+
+
+def compute_atr_series(candles: list[Candle], period: int = 14, session_aware: bool = False) -> list[Optional[float]]:
     """Wilder's ATR(period) aligned 1:1 with `candles`."""
     n = len(candles)
     result: list[Optional[float]] = [None] * n
@@ -210,8 +221,7 @@ def compute_atr_series(candles: list[Candle], period: int = 14) -> list[Optional
         return result
     trs = [candles[0].range_pts]
     for i in range(1, n):
-        c, p = candles[i], candles[i - 1]
-        trs.append(max(c.range_pts, abs(c.high - p.close), abs(c.low - p.close)))
+        trs.append(_true_range(candles[i], candles[i - 1], session_aware))
     sm_tr = sum(trs[1 : period + 1])
     result[period] = sm_tr / period
     for i in range(period + 1, n):
@@ -220,7 +230,7 @@ def compute_atr_series(candles: list[Candle], period: int = 14) -> list[Optional
     return result
 
 
-def compute_adx_series(candles: list[Candle], period: int = 14) -> list[Optional[float]]:
+def compute_adx_series(candles: list[Candle], period: int = 14, session_aware: bool = False) -> list[Optional[float]]:
     """Wilder's ADX(period) aligned 1:1 with `candles`."""
     n = len(candles)
     result: list[Optional[float]] = [None] * n
@@ -231,7 +241,11 @@ def compute_adx_series(candles: list[Candle], period: int = 14) -> list[Optional
     minus_dm = [0.0]
     for i in range(1, n):
         c, p = candles[i], candles[i - 1]
-        trs.append(max(c.range_pts, abs(c.high - p.close), abs(c.low - p.close)))
+        trs.append(_true_range(c, p, session_aware))
+        if session_aware and _ist_day(c.timestamp_ms) != _ist_day(p.timestamp_ms):
+            plus_dm.append(0.0)
+            minus_dm.append(0.0)
+            continue
         up = c.high - p.high
         dn = p.low - c.low
         plus_dm.append(up if (up > dn and up > 0) else 0.0)
@@ -561,7 +575,7 @@ class EMASniperStrategy:
         atr_ok = True
         if self.config.enable_max_candle_atr_filter:
             window = self.candles[-max(120, self.config.atr_period * 4) :]
-            atr_val = compute_atr_series(window, self.config.atr_period)[-1]
+            atr_val = compute_atr_series(window, self.config.atr_period, self.config.session_aware_atr)[-1]
             if atr_val is not None and atr_val > 0:
                 ratio = rng / atr_val
                 atr_ok = ratio <= self.config.max_candle_atr_mult
@@ -578,7 +592,7 @@ class EMASniperStrategy:
         adx_ok = True
         if self.config.enable_adx_filter:
             window = self.candles[-max(150, self.config.adx_period * 6) :]
-            adx_val = compute_adx_series(window, self.config.adx_period)[-1]
+            adx_val = compute_adx_series(window, self.config.adx_period, self.config.session_aware_atr)[-1]
             if adx_val is not None:
                 adx_ok = adx_val >= self.config.min_adx
                 checks.append(

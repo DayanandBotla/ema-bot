@@ -41,7 +41,10 @@ class BotConfig:
     max_recent_crosses: int = 1        # Anti-chop: max crosses in last 6 bars
     chop_lookback_bars: int = 6
     min_ema_slope_pts: float = 1.0     # Minimum EMA 22 directional slope
-    touch_tolerance_pts: float = 0.75  # Allows touch-and-break confirmation
+    touch_tolerance_pts: float = 0.75  # Allows touch-and-break confirmation (only when require_true_cross=False)
+    # Fix: a cross must be a real sign change of (EMA22 - EMA44). With False, the tolerance lets the bar
+    # after a cross fire the same signal again (a later, more extended second chance).
+    require_true_cross: bool = True
     min_quality_score: int = 100       # 0-100 minimum score to fire entry (100 = all 5 checks pass)
     require_ema44_slope: bool = True   # Gate: EMA 44 must slope in trade direction
     ema44_slope_lookback: int = 3      # Lookback bars for EMA 44 slope check

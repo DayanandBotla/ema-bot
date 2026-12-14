@@ -435,12 +435,16 @@ class EMASniperStrategy:
         curr_diff = c22 - c44
         tol = self.config.touch_tolerance_pts
 
-        bullish_cross = (prev_diff <= tol) and (curr_diff > 0) and (curr_diff > prev_diff) and (
-            prev_diff <= 0 or (abs(prev_diff) <= tol and curr_diff > tol)
-        )
-        bearish_cross = (prev_diff >= -tol) and (curr_diff < 0) and (curr_diff < prev_diff) and (
-            prev_diff >= 0 or (abs(prev_diff) <= tol and curr_diff < -tol)
-        )
+        if self.config.require_true_cross:
+            bullish_cross = prev_diff <= 0 < curr_diff
+            bearish_cross = prev_diff >= 0 > curr_diff
+        else:
+            bullish_cross = (prev_diff <= tol) and (curr_diff > 0) and (curr_diff > prev_diff) and (
+                prev_diff <= 0 or (abs(prev_diff) <= tol and curr_diff > tol)
+            )
+            bearish_cross = (prev_diff >= -tol) and (curr_diff < 0) and (curr_diff < prev_diff) and (
+                prev_diff >= 0 or (abs(prev_diff) <= tol and curr_diff < -tol)
+            )
 
         if not bullish_cross and not bearish_cross:
             return SignalDecision(

@@ -838,13 +838,15 @@ async def index() -> FileResponse:
     return FileResponse(BASE_DIR / "static" / "index.html")
 
 
+# Endpoints that touch the bot lock are plain `def`: FastAPI runs them in a worker thread,
+# so a lock held during order placement cannot block the asyncio event loop.
 @app.get("/api/state")
-async def get_state() -> dict:
+def get_state() -> dict:
     return runtime.snapshot()
 
 
 @app.post("/api/config")
-async def post_config(payload: ConfigUpdate) -> dict:
+def post_config(payload: ConfigUpdate) -> dict:
     try:
         cfg = runtime.update_config(payload.data)
         return {"ok": True, "config": cfg.to_public_dict()}
@@ -853,7 +855,7 @@ async def post_config(payload: ConfigUpdate) -> dict:
 
 
 @app.post("/api/start")
-async def post_start(payload: Optional[ConfigUpdate] = None) -> dict:
+def post_start(payload: Optional[ConfigUpdate] = None) -> dict:
     try:
         if payload and payload.data:
             runtime.update_config(payload.data)
@@ -872,7 +874,7 @@ def post_stop() -> dict:
 
 
 @app.post("/api/square-off")
-async def post_square_off() -> dict:
+def post_square_off() -> dict:
     closed = runtime.manual_square_off()
     return {"ok": True, "closed_trade": closed}
 
@@ -882,7 +884,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     await ws.accept()
     try:
         while True:
-            await ws.send_json(runtime.snapshot())
+            # snapshot() takes the bot lock; run it off the event loop so an in-flight order
+            # never freezes the server (dashboard, Stop and Square-off stay responsive).
+            await ws.send_json(await asyncio.to_thread(runtime.snapshot))
             await asyncio.sleep(0.5)
     except WebSocketDisconnect:
         pass

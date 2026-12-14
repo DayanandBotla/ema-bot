@@ -84,3 +84,31 @@ class TestBrokerReconciliation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestServerResponsiveness(unittest.TestCase):
+    def test_held_bot_lock_does_not_freeze_event_loop(self):
+        import os
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        from app import app, runtime
+
+        with patch.dict(os.environ, {"AUTO_START_PAPER": "false"}):
+            with TestClient(app) as client:
+                runtime._lock.acquire()
+                try:
+                    t = threading.Thread(target=lambda: client.get("/api/state"), daemon=True)
+                    t.start()
+                    time.sleep(0.2)  # /api/state is now blocked on the lock
+                    t0 = time.monotonic()
+                    res = client.get("/")
+                    elapsed = time.monotonic() - t0
+                finally:
+                    runtime._lock.release()
+                t.join(timeout=5)
+        self.assertEqual(res.status_code, 200)
+        self.assertLess(elapsed, 1.0)

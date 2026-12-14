@@ -185,6 +185,8 @@ class SahiBrokerAdapter:
             raise RuntimeError(f"Invalid LTP ({raw_ltp}) for instrument {instrument_id}")
 
         spread_pct: Optional[float] = None
+        bid: Optional[float] = None
+        ask: Optional[float] = None
         best_buys = quote.get("best_buys") or []
         best_sells = quote.get("best_sells") or []
         depth = quote.get("depth") or {}
@@ -193,13 +195,22 @@ class SahiBrokerAdapter:
         bid_raw = quote.get("best_bid_price") or (buys[0].get("price") if buys and isinstance(buys[0], dict) else None)
         ask_raw = quote.get("best_ask_price") or (sells[0].get("price") if sells and isinstance(sells[0], dict) else None)
         if bid_raw and ask_raw:
-            bid = float(bid_raw) / 100.0
-            ask = float(ask_raw) / 100.0
-            if bid > 0 and ask >= bid:
+            b = float(bid_raw) / 100.0
+            a = float(ask_raw) / 100.0
+            if b > 0 and a >= b:
+                bid, ask = b, a
                 mid = (bid + ask) / 2.0
                 spread_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else None
 
-        return {"ltp": ltp, "spread_pct": spread_pct}
+        return {"ltp": ltp, "spread_pct": spread_pct, "bid": bid, "ask": ask}
+
+    def get_quote_safe(self, instrument_id: int) -> dict:
+        """Quote snapshot that never raises (empty dict on failure); used for logging/paper fills."""
+        try:
+            return self.get_quote_snapshot(instrument_id)
+        except Exception as exc:
+            logger.warning("Quote for %s unavailable: %s", instrument_id, exc)
+            return {}
 
     def get_ltp(self, instrument_id: int) -> float:
         ltp = self.get_quote_snapshot(instrument_id)["ltp"]

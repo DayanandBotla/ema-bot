@@ -63,6 +63,16 @@ class BotConfig:
     profit_lock_gap_rs: float = 500.0    # Distance behind jump step (when enabled)
     broker_catastrophe_sl_pct: float = 30.0  # Hard broker SL safety net in LIVE mode
 
+    # Transaction costs (itemised; see costs.py). Deducted from PAPER and LIVE P&L and the daily loss check.
+    brokerage_per_order_rs: float = 20.0
+    stt_sell_pct: float = 0.15
+    exchange_txn_pct: float = 0.03503
+    sebi_fee_pct: float = 0.0001
+    stamp_duty_buy_pct: float = 0.003
+    gst_pct: float = 18.0
+    # PAPER fills: buy at ask / sell at bid when the quote has them, else LTP -/+ this many option points
+    paper_slippage_pts: float = 0.5
+
     # Intraday session timing (IST)
     entry_start_ist: str = "09:20"
     entry_end_ist: str = "14:45"
@@ -104,6 +114,9 @@ class BotConfig:
             errors.append("Min ADX cannot be negative.")
         if self.cooldown_bars_after_loss < 0 or self.max_losses_per_day < 0:
             errors.append("Cooldown bars and max losses per day cannot be negative.")
+        if min(self.brokerage_per_order_rs, self.stt_sell_pct, self.exchange_txn_pct, self.sebi_fee_pct,
+               self.stamp_duty_buy_pct, self.gst_pct, self.paper_slippage_pts) < 0:
+            errors.append("Cost rates and paper slippage cannot be negative.")
         if self.max_spread_pct < 0:
             errors.append("Max spread % cannot be negative.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:

@@ -62,7 +62,10 @@ class TestExitSafety(unittest.TestCase):
             trade = rt.strategy.closed_trades[-1]
             self.assertEqual(trade.qty, 130)
             self.assertAlmostEqual(trade.exit_price, 145.0)
-            self.assertAlmostEqual(trade.pnl_rs, (150 - 160) * 65 + (140 - 160) * 65)
+            from costs import rates_from_config, round_trip_charges
+            charges = round_trip_charges(160.0, 145.0, 130, rates_from_config(rt.config))["total_rs"]
+            self.assertGreater(charges, 40.0)
+            self.assertAlmostEqual(trade.pnl_rs, (150 - 160) * 65 + (140 - 160) * 65 - charges, places=2)
             second_call = broker.place_market_order.call_args_list[1].kwargs
             self.assertEqual(second_call["qty"], 65)
 
@@ -151,3 +154,41 @@ class TestEntryReconciliation(unittest.TestCase):
             self.assertIn("Unreconciled BUY", rt.strategy.halted_reason)
             ok, _ = rt.strategy.can_enter_new_trade(NOW)
             self.assertFalse(ok)
+
+
+class TestCostsAndPaperFills(unittest.TestCase):
+    def test_itemised_charges_match_hand_calculation(self):
+        from costs import ChargeRates, round_trip_charges
+        c = round_trip_charges(160.0, 170.0, 65, ChargeRates())
+        buy, sell = 160 * 65, 170 * 65
+        exch = (buy + sell) * 0.0003503
+        sebi = (buy + sell) * 0.000001
+        expected = 40 + sell * 0.0015 + exch + sebi + buy * 0.00003 + (40 + exch + sebi) * 0.18
+        self.assertAlmostEqual(c["total_rs"], round(expected, 2), places=1)
+
+    def test_paper_entry_pays_ask_and_exit_hits_bid_with_costs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = BotRuntime(state_path=Path(tmp) / "state.json")
+            rt.config = BotConfig(mode="PAPER", feed_source="SAHI", sahi_key_id="pk", sahi_secret="sk")
+            rt.strategy = EMASniperStrategy(rt.config)
+            broker = MagicMock()
+            broker.find_atm_option.return_value = {
+                "id": 777, "symbol": "NIFTY_25950CE", "strike": 25950, "expiry_date": "16-12-2026",
+                "lot_size": 65, "tick_size": 0.05, "freeze_quantity": 1755,
+            }
+            broker.get_quote_snapshot.return_value = {"ltp": 155.0, "spread_pct": 0.26, "bid": 154.8, "ask": 155.2}
+            rt.broker = broker
+            rt._execute_entry("CE", make_candle(1, 25900, 25930, 25895, 25925), 100, NOW)
+            pos = rt.strategy.position
+            self.assertAlmostEqual(pos.entry_option_price, 155.2)
+            self.assertAlmostEqual(pos.context["entry_slippage_vs_ltp"], 0.2)
+            self.assertEqual(pos.context["entry_bid"], 154.8)
+            self.assertGreater(pos.est_cost_rs, 0)
+            broker.place_market_order.assert_not_called()
+
+            broker.get_quote_safe.return_value = {"ltp": 170.0, "bid": 169.7, "ask": 170.3}
+            pos.current_option_price = 170.0
+            trade = rt._execute_exit("Opposite 22/44 Crossover Reversal", NOW)
+            self.assertAlmostEqual(trade.exit_price, 169.7)
+            self.assertLess(trade.pnl_rs, (169.7 - 155.2) * 65)
+            self.assertEqual(rt._last_closed_context["exit_fill_source"], "PAPER_BID")

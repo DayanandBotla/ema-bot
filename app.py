@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from config import BotConfig
+from costs import rates_from_config, round_trip_charges
 from sahi_client import DEFAULT_NIFTY_FREEZE_QTY, MarketSimulator, SahiBrokerAdapter
 from strategy import ActivePosition, CandleAggregator, ClosedTrade, EMASniperStrategy, IST
 
@@ -74,6 +75,7 @@ class BotRuntime:
         self._pending_exit_reason: Optional[str] = None
         self._pending_exit_attempts = 0
         self._pending_exit_next_try = 0.0
+        self._last_closed_context: dict = {}
         self._session_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
         self._state_path = state_path or (BASE_DIR / "bot_state.json")
         self._load_persisted_state()
@@ -402,15 +404,13 @@ class BotRuntime:
                 if sl and sl.get("filled_qty") and sl.get("avg_price"):
                     px = sl["avg_price"]
                 with self._lock:
-                    trade = self.strategy.close_position(px, "Reconciled: broker shows flat", now_ist)
+                    trade = self._close_with_costs(px, "Reconciled: broker shows flat", now_ist, {}, "RECONCILED_APPROX")
                     self._save_state()
                 self.log_event(
                     "WARN",
                     f"Restored position {pos.symbol} is flat at broker; booked at ₹{px:.2f} (approximate).",
                     now_ist,
                 )
-                if trade:
-                    self._journal_trade(trade)
             else:
                 if net != pos.qty:
                     self.log_event("WARN", f"Position qty mismatch {pos.symbol}: bot {pos.qty}, broker {net}; adopting broker.", now_ist)
@@ -505,7 +505,8 @@ class BotRuntime:
                 return
             if self.config.feed_source != "SAHI" or self.broker is None:
                 lot_size = self.config.default_lot_size
-                opt_ltp = 165.0
+                sim_ltp = 165.0
+                opt_ltp = sim_ltp + self.config.paper_slippage_pts
                 lots = self.strategy.compute_lots(opt_ltp, lot_size)
                 qty = lots * lot_size
                 symbol = f"NIFTY_WK_{atm_strike}{option_type}"
@@ -522,6 +523,8 @@ class BotRuntime:
                     quality_score=quality_score,
                     now_ist=now_ist,
                 )
+                self._stamp_entry(pos, {"ltp": sim_ltp, "bid": None, "ask": None, "spread_pct": None},
+                                  signal_candle, now_ist, fill_source="SIM_LTP+slippage")
                 self._save_state()
                 self.log_event(
                     "TRADE",
@@ -541,6 +544,7 @@ class BotRuntime:
             quote = broker.get_quote_snapshot(contract["id"])
             opt_ltp = float(quote["ltp"])
             spread_pct = quote.get("spread_pct")
+            ask = quote.get("ask")
             if self.config.max_spread_pct > 0 and spread_pct is not None and spread_pct > self.config.max_spread_pct:
                 self.log_event(
                     "WARN",
@@ -553,7 +557,9 @@ class BotRuntime:
             qty = lots * lot_size
             order_id = None
             cat_sl_id = None
-            fill_price = opt_ltp
+            # PAPER: pay the ask (or LTP + slippage) like a real market buy would
+            fill_price = float(ask) if ask else opt_ltp + self.config.paper_slippage_pts
+            fill_source = "PAPER_ASK" if ask else "PAPER_LTP+slippage"
 
             if is_live:
                 try:
@@ -574,6 +580,7 @@ class BotRuntime:
                 order_id = fill["order_ids"][0] if fill["order_ids"] else None
                 qty = fill["filled_qty"]
                 fill_price = fill["avg_price"] or opt_ltp
+                fill_source = "BROKER_AVG" if fill["avg_price"] else "LTP_FALLBACK"
                 if fill.get("uncertain"):
                     net = broker.get_net_qty(contract["symbol"])
                     if net is None:
@@ -614,6 +621,8 @@ class BotRuntime:
                     now_ist=now_ist,
                     broker_order_id=order_id,
                 )
+                self._stamp_entry(pos, quote, signal_candle, now_ist, fill_source=fill_source,
+                                  contract=contract, order_id=order_id)
                 self._save_state()
 
             if is_live:
@@ -660,7 +669,11 @@ class BotRuntime:
             if pos is None or self._order_in_flight:
                 return None
             if self.config.feed_source != "SAHI" or self.broker is None:
-                trade = self.strategy.close_position(pos.current_option_price, reason, now_ist)
+                ltp = pos.current_option_price
+                trade = self._close_with_costs(
+                    max(0.05, ltp - self.config.paper_slippage_pts), reason, now_ist,
+                    {"ltp": ltp, "bid": None, "ask": None}, "SIM_LTP-slippage",
+                )
                 self._clear_pending_exit()
                 self._save_state()
                 if trade:
@@ -710,12 +723,20 @@ class BotRuntime:
 
                 if pos.qty > 0:
                     raise ExitDeferred(f"{pos.qty} qty still open after SELL (partial fill)")
+            exit_quote = broker.get_quote_safe(pos.instrument_id) if hasattr(broker, "get_quote_safe") else {}
+            if not isinstance(exit_quote, dict):
+                exit_quote = {}
+            if is_live:
+                exit_px, exit_source = pos.current_option_price, "BROKER_AVG"
             else:
-                pass  # PAPER on live feed: exit at last option LTP
+                bid = exit_quote.get("bid")
+                ltp = exit_quote.get("ltp") or pos.current_option_price
+                exit_px = float(bid) if bid else max(0.05, float(ltp) - self.config.paper_slippage_pts)
+                exit_source = "PAPER_BID" if bid else "PAPER_LTP-slippage"
 
             broker.unsubscribe_extra([pos.instrument_id])
             with self._lock:
-                trade = self.strategy.close_position(pos.current_option_price, reason, now_ist)
+                trade = self._close_with_costs(exit_px, reason, now_ist, exit_quote, exit_source)
                 self._clear_pending_exit()
                 self._save_state()
             if trade:
@@ -729,6 +750,65 @@ class BotRuntime:
         finally:
             with self._lock:
                 self._order_in_flight = False
+
+    def _stamp_entry(
+        self,
+        pos: ActivePosition,
+        quote: dict,
+        signal_candle: Any,
+        now_ist: datetime,
+        *,
+        fill_source: str,
+        contract: Optional[dict] = None,
+        order_id: Optional[str] = None,
+    ) -> None:
+        """Records quotes vs fill (for slippage measurement) and the estimated round-trip cost."""
+        ltp = quote.get("ltp")
+        pos.context.update({
+            "date_ist": now_ist.strftime("%Y-%m-%d"),
+            "mode": self.config.mode,
+            "feed": self.config.feed_source,
+            "signal_bar_ts_ms": signal_candle.timestamp_ms,
+            "signal_close": signal_candle.close,
+            "entry_ltp": ltp,
+            "entry_bid": quote.get("bid"),
+            "entry_ask": quote.get("ask"),
+            "entry_spread_pct": quote.get("spread_pct"),
+            "entry_fill": pos.entry_option_price,
+            "entry_fill_source": fill_source,
+            "entry_slippage_vs_ltp": round(pos.entry_option_price - ltp, 2) if ltp else None,
+            "expiry_date": (contract or {}).get("expiry_date"),
+            "order_id": order_id,
+        })
+        est = round_trip_charges(pos.entry_option_price, pos.entry_option_price, pos.qty, rates_from_config(self.config))
+        pos.est_cost_rs = est["total_rs"]
+
+    def _close_with_costs(
+        self, exit_px: float, reason: str, now_ist: datetime, exit_quote: dict, exit_source: str
+    ) -> Optional[ClosedTrade]:
+        """Closes the remaining quantity at exit_px and deducts itemised round-trip charges."""
+        pos = self.strategy.position
+        if pos is None:
+            return None
+        total_qty = max(1, pos.original_qty)
+        avg_exit = (pos.partial_exit_value_rs + exit_px * pos.qty) / total_qty
+        charges = round_trip_charges(pos.entry_option_price, avg_exit, total_qty, rates_from_config(self.config))
+        ltp = exit_quote.get("ltp")
+        pos.context.update({
+            "exit_ltp": ltp,
+            "exit_bid": exit_quote.get("bid"),
+            "exit_ask": exit_quote.get("ask"),
+            "exit_fill": round(avg_exit, 2),
+            "exit_fill_source": exit_source,
+            "exit_slippage_vs_ltp": round(ltp - avg_exit, 2) if ltp else None,
+            "charges": charges,
+        })
+        pos.est_cost_rs = 0.0  # replaced by the actual charges below
+        self._last_closed_context = dict(pos.context)
+        trade = self.strategy.close_position(exit_px, reason, now_ist, extra_cost_rs=charges["total_rs"])
+        if trade:
+            self._journal_trade(trade)
+        return trade
 
     def _log_trade_exit(self, trade: ClosedTrade, reason: str, now_ist: datetime) -> None:
         self.log_event(

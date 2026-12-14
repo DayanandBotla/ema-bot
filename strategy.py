@@ -112,6 +112,10 @@ class ActivePosition:
     original_qty: int = 0
     partial_pnl_rs: float = 0.0
     partial_exit_value_rs: float = 0.0
+    # Free-form audit record: signal features, quotes and fills (written to the trade journal)
+    context: dict = field(default_factory=dict)
+    # Estimated round-trip charges, so live P&L and the daily loss check are net of costs
+    est_cost_rs: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.original_qty:
@@ -119,7 +123,7 @@ class ActivePosition:
 
     @property
     def unrealized_pnl_rs(self) -> float:
-        return self.partial_pnl_rs + (self.current_option_price - self.entry_option_price) * self.qty
+        return self.partial_pnl_rs + (self.current_option_price - self.entry_option_price) * self.qty - self.est_cost_rs
 
     def to_dict(self) -> dict:
         return {

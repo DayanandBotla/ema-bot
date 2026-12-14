@@ -114,3 +114,40 @@ class TestExitSafety(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEntryReconciliation(unittest.TestCase):
+    def _rt(self, tmp):
+        rt = BotRuntime(state_path=Path(tmp) / "state.json")
+        rt.config = BotConfig(mode="LIVE", feed_source="SAHI", sahi_key_id="pk", sahi_secret="sk")
+        rt.strategy = EMASniperStrategy(rt.config)
+        broker = MagicMock()
+        broker.find_atm_option.return_value = {
+            "id": 777, "symbol": "NIFTY_25950CE", "strike": 25950, "expiry_date": "16-12-2026",
+            "lot_size": 65, "tick_size": 0.05, "freeze_quantity": 1755,
+        }
+        broker.get_quote_snapshot.return_value = {"ltp": 155.0, "spread_pct": 0.3, "bid": 154.9, "ask": 155.1}
+        broker.place_catastrophe_sl.return_value = "SL9"
+        rt.broker = broker
+        return rt, broker
+
+    def test_buy_timeout_adopts_broker_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, broker = self._rt(tmp)
+            broker.place_market_order.side_effect = TimeoutError("read timeout")
+            broker.get_net_qty.return_value = 65
+            rt._execute_entry("CE", make_candle(1, 25900, 25930, 25895, 25925), 100, NOW)
+            self.assertIsNotNone(rt.strategy.position)
+            self.assertEqual(rt.strategy.position.qty, 65)
+            broker.place_catastrophe_sl.assert_called_once()
+
+    def test_buy_timeout_with_unreadable_positions_halts_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, broker = self._rt(tmp)
+            broker.place_market_order.side_effect = TimeoutError("read timeout")
+            broker.get_net_qty.return_value = None
+            rt._execute_entry("CE", make_candle(1, 25900, 25930, 25895, 25925), 100, NOW)
+            self.assertIsNone(rt.strategy.position)
+            self.assertIn("Unreconciled BUY", rt.strategy.halted_reason)
+            ok, _ = rt.strategy.can_enter_new_trade(NOW)
+            self.assertFalse(ok)

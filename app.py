@@ -430,7 +430,7 @@ class BotRuntime:
                 lots = self.strategy.compute_lots(opt_ltp, lot_size)
                 qty = lots * lot_size
                 symbol = f"NIFTY_WK_{atm_strike}{option_type}"
-                self._active_contract = {"symbol": symbol, "freeze_quantity": 1800}
+                self._active_contract = {"symbol": symbol, "freeze_quantity": DEFAULT_NIFTY_FREEZE_QTY, "lot_size": lot_size}
                 pos = self.strategy.open_position(
                     option_type=option_type,
                     symbol=symbol,
@@ -477,17 +477,48 @@ class BotRuntime:
             fill_price = opt_ltp
 
             if is_live:
-                fill = broker.place_market_order(
-                    symbol=contract["symbol"],
-                    side="BUY",
-                    qty=qty,
-                    freeze_qty=contract["freeze_quantity"],
-                )
+                try:
+                    fill = broker.place_market_order(
+                        symbol=contract["symbol"],
+                        side="BUY",
+                        qty=qty,
+                        freeze_qty=contract["freeze_quantity"],
+                        lot_size=lot_size,
+                    )
+                except RuntimeError as exc:
+                    # Known outcome: every order is terminal with zero fill.
+                    self.log_event("WARN", f"Entry BUY not filled ({contract['symbol']}): {exc}", now_ist)
+                    return
+                except Exception as exc:
+                    self.log_event("ERROR", f"Entry BUY raised ({contract['symbol']}); reconciling: {exc}", now_ist)
+                    fill = {"order_ids": [], "filled_qty": 0, "avg_price": 0.0, "partial_fill": True, "uncertain": True}
                 order_id = fill["order_ids"][0] if fill["order_ids"] else None
                 qty = fill["filled_qty"]
                 fill_price = fill["avg_price"] or opt_ltp
+                if fill.get("uncertain"):
+                    net = broker.get_net_qty(contract["symbol"])
+                    if net is None:
+                        with self._lock:
+                            self.strategy.halted_reason = (
+                                f"Unreconciled BUY on {contract['symbol']}: order outcome and broker positions "
+                                "unknown. New entries halted; check the broker terminal."
+                            )
+                        self.log_event("ERROR", self.strategy.halted_reason, now_ist)
+                        self._save_state()
+                        return
+                    if net != qty:
+                        self.log_event(
+                            "WARN",
+                            f"Reconciled {contract['symbol']}: broker net qty {net} vs confirmed fills {qty}; adopting broker qty.",
+                            now_ist,
+                        )
+                    qty = max(0, net)
+                    if qty == 0:
+                        self.log_event("WARN", f"Entry BUY on {contract['symbol']} did not fill (broker flat).", now_ist)
+                        return
                 if fill.get("partial_fill"):
-                    self.log_event("WARN", f"Partial BUY fill on {contract['symbol']}: filled {qty} qty.", now_ist)
+                    self.log_event("WARN", f"Partial BUY fill on {contract['symbol']}: holding {qty} qty.", now_ist)
+                lots = max(1, qty // max(1, lot_size))
 
             with self._lock:
                 self._active_contract = contract

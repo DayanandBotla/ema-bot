@@ -48,7 +48,9 @@ class TestExecutionAndState(unittest.TestCase):
             rt.config = BotConfig(mode="LIVE", feed_source="SAHI", sahi_key_id="pk", sahi_secret="sk")
             rt.strategy = EMASniperStrategy(rt.config)
             broker = MagicMock()
-            broker.get_order_detail_safe.return_value = {"status": "Completed", "avg_price": 11200}
+            broker.cancel_and_confirm.return_value = {
+                "confirmed": True, "status": "Completed", "filled_qty": 65, "avg_price": 112.0,
+            }
             rt.broker = broker
 
             now = datetime(2026, 12, 11, 11, 0, tzinfo=IST)

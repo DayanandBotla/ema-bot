@@ -108,10 +108,18 @@ class ActivePosition:
     peak_pnl_rs: float = 0.0
     locked_profit_rs: Optional[float] = None
     tsl_active: bool = False
+    # Partial-exit bookkeeping: lots already sold stay part of the same trade.
+    original_qty: int = 0
+    partial_pnl_rs: float = 0.0
+    partial_exit_value_rs: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.original_qty:
+            self.original_qty = self.qty
 
     @property
     def unrealized_pnl_rs(self) -> float:
-        return (self.current_option_price - self.entry_option_price) * self.qty
+        return self.partial_pnl_rs + (self.current_option_price - self.entry_option_price) * self.qty
 
     def to_dict(self) -> dict:
         return {
@@ -717,6 +725,16 @@ class EMASniperStrategy:
         self.position = pos
         return pos
 
+    def reduce_position(self, qty: int, exit_price: float) -> None:
+        """Books a partial exit of `qty` units at `exit_price`; the position stays open for the rest."""
+        if self.position is None or qty <= 0:
+            return
+        pos = self.position
+        qty = min(int(qty), pos.qty)
+        pos.partial_pnl_rs += (exit_price - pos.entry_option_price) * qty
+        pos.partial_exit_value_rs += exit_price * qty
+        pos.qty -= qty
+
     def close_position(
         self,
         exit_price: float,
@@ -724,10 +742,15 @@ class EMASniperStrategy:
         now_ist: datetime,
         extra_cost_rs: float = 0.0,
     ) -> Optional[ClosedTrade]:
+        """Closes the remaining quantity at `exit_price` (if any) and books the whole trade."""
         if self.position is None:
             return None
         pos = self.position
-        pnl = (exit_price - pos.entry_option_price) * pos.qty - extra_cost_rs
+        if pos.qty > 0:
+            self.reduce_position(pos.qty, exit_price)
+        closed_qty = max(1, pos.original_qty)
+        avg_exit = pos.partial_exit_value_rs / closed_qty
+        pnl = pos.partial_pnl_rs - extra_cost_rs
         self.realized_pnl_rs += pnl
         if pnl <= 0:
             self.day_losses += 1
@@ -740,12 +763,12 @@ class EMASniperStrategy:
             option_type=pos.option_type,
             symbol=pos.symbol,
             strike=pos.strike,
-            qty=pos.qty,
+            qty=pos.original_qty,
             lots=pos.lots,
             entry_time_ist=pos.entry_time_ist,
             exit_time_ist=now_ist.strftime("%H:%M:%S"),
             entry_price=pos.entry_option_price,
-            exit_price=exit_price,
+            exit_price=round(avg_exit, 2),
             pnl_rs=pnl,
             exit_reason=exit_reason,
             quality_score=pos.quality_score,

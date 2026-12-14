@@ -192,3 +192,23 @@ class TestCostsAndPaperFills(unittest.TestCase):
             self.assertAlmostEqual(trade.exit_price, 169.7)
             self.assertLess(trade.pnl_rs, (169.7 - 155.2) * 65)
             self.assertEqual(rt._last_closed_context["exit_fill_source"], "PAPER_BID")
+
+
+class TestCatastropheSlPolling(unittest.TestCase):
+    def test_broker_sl_fill_closes_position_without_selling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, broker = live_runtime(tmp, qty=65)
+            broker.get_order_detail_safe.return_value = {"status": "Completed", "filled_qty": 65, "avg_price": 11200}
+            rt._poll_catastrophe_sl(NOW, min_interval_sec=0)
+            self.assertIsNone(rt.strategy.position)
+            self.assertAlmostEqual(rt.strategy.closed_trades[-1].exit_price, 112.0)
+            broker.place_market_order.assert_not_called()
+
+    def test_rejected_sl_is_reported_and_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, broker = live_runtime(tmp, qty=65)
+            broker.get_order_detail_safe.return_value = {"status": "Rejected", "filled_qty": 0}
+            rt._poll_catastrophe_sl(NOW, min_interval_sec=0)
+            self.assertIsNotNone(rt.strategy.position)
+            self.assertIsNone(rt.strategy.position.catastrophe_sl_order_id)
+            self.assertTrue(any("no broker-side SL" in e["message"] for e in rt.events))

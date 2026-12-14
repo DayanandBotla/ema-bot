@@ -78,6 +78,7 @@ class BotRuntime:
         self._pending_exit_next_try = 0.0
         self._last_closed_context: dict = {}
         self._journal_obj: Optional[Journal] = None
+        self._last_sl_poll = 0.0
         self._entry_features: dict = {}
         self._session_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
         self._state_path = state_path or (BASE_DIR / "bot_state.json")
@@ -323,6 +324,7 @@ class BotRuntime:
                     elif hhmm >= self.config.square_off_ist and not self._order_in_flight:
                         # Clock-driven square-off: does not depend on a spot tick arriving.
                         self._execute_exit(f"Auto Square-Off ({self.config.square_off_ist} IST, watchdog)", now_ist)
+            self._poll_catastrophe_sl(now_ist)
             if elapsed > 20.0 and broker is not None:
                 self.log_event(
                     "WARN",
@@ -388,6 +390,46 @@ class BotRuntime:
             if self._stop_event.wait(backoff):
                 break
             backoff = min(30.0, backoff * 2.0)
+
+    def _poll_catastrophe_sl(self, now_ist: datetime, min_interval_sec: float = 10.0) -> None:
+        """LIVE: detect a broker-side SL fill promptly instead of at the next exit attempt."""
+        with self._lock:
+            pos = self.strategy.position
+            broker = self.broker
+            if (
+                self.config.mode != "LIVE" or pos is None or broker is None or not pos.catastrophe_sl_order_id
+                or self._order_in_flight or time.monotonic() - self._last_sl_poll < min_interval_sec
+            ):
+                return
+            self._last_sl_poll = time.monotonic()
+            sl_id = pos.catastrophe_sl_order_id
+        detail = broker.get_order_detail_safe(sl_id) or {}
+        status = detail.get("status", "")
+        filled = int(detail.get("filled_qty") or 0)
+        avg = float(detail.get("avg_price") or 0) / 100.0
+        with self._lock:
+            if self.strategy.position is not pos or pos.catastrophe_sl_order_id != sl_id:
+                return
+            if status in ("Rejected", "Cancelled") and filled == 0:
+                pos.catastrophe_sl_order_id = None
+                self._save_state()
+                self.log_event("ERROR", f"Catastrophe SL {sl_id} is {status}; {pos.symbol} has no broker-side SL.", now_ist)
+                return
+            if status == "Completed" and filled > 0:
+                pos.catastrophe_sl_order_id = None
+                self.strategy.reduce_position(filled, avg or pos.current_option_price)
+                if pos.qty <= 0:
+                    broker.unsubscribe_extra([pos.instrument_id])
+                    trade = self._close_with_costs(avg or pos.current_option_price, "Catastrophe SL filled at broker",
+                                                   now_ist, {}, "BROKER_SL_AVG")
+                    self._clear_pending_exit()
+                    self._save_state()
+                    if trade:
+                        self._log_trade_exit(trade, trade.exit_reason, now_ist)
+                    self._stop_if_halted_and_flat()
+                else:
+                    self._save_state()
+                    self._mark_pending_exit(f"Catastrophe SL filled {filled} qty; selling remainder")
 
     def _reconcile_with_broker(self, broker: SahiBrokerAdapter) -> None:
         """

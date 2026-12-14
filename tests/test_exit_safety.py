@@ -212,3 +212,13 @@ class TestCatastropheSlPolling(unittest.TestCase):
             self.assertIsNotNone(rt.strategy.position)
             self.assertIsNone(rt.strategy.position.catastrophe_sl_order_id)
             self.assertTrue(any("no broker-side SL" in e["message"] for e in rt.events))
+
+
+class TestSpreadFailClosed(unittest.TestCase):
+    def test_live_entry_skips_when_spread_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, broker = TestEntryReconciliation()._rt(tmp)
+            broker.get_quote_snapshot.return_value = {"ltp": 155.0, "spread_pct": None, "bid": None, "ask": None}
+            rt._execute_entry("CE", make_candle(1, 25900, 25930, 25895, 25925), 100, NOW)
+            self.assertIsNone(rt.strategy.position)
+            broker.place_market_order.assert_not_called()

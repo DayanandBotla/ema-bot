@@ -688,6 +688,13 @@ class BotRuntime:
             opt_ltp = float(quote["ltp"])
             spread_pct = quote.get("spread_pct")
             ask = quote.get("ask")
+            if self.config.max_spread_pct > 0 and spread_pct is None and is_live:
+                self.log_event(
+                    "WARN",
+                    f"Signal skipped ({contract['symbol']}): bid-ask spread unknown (no depth in quote); LIVE fails closed.",
+                    now_ist,
+                )
+                return
             if self.config.max_spread_pct > 0 and spread_pct is not None and spread_pct > self.config.max_spread_pct:
                 self.log_event(
                     "WARN",

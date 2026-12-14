@@ -527,7 +527,7 @@
       if (cfg.mode === "LIVE" && !confirm("Start bot in LIVE mode with REAL Sahi orders?")) return;
       const res = await fetch("/api/start", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Requested-With": "ema-dashboard" },
         body: JSON.stringify({ data: cfg }),
       });
       if (!res.ok) {
@@ -537,12 +537,20 @@
     }
 
     async function stopBot() {
-      await fetch("/api/stop", { method: "POST" });
+      const res = await fetch("/api/stop", { method: "POST", headers: { "X-Requested-With": "ema-dashboard" } });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showError(err.detail || "Stop failed.");
+      }
     }
 
     async function squareOff() {
       if (!confirm("Square off active position immediately?")) return;
-      await fetch("/api/square-off", { method: "POST" });
+      const res = await fetch("/api/square-off", { method: "POST", headers: { "X-Requested-With": "ema-dashboard" } });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showError(err.detail || "Square-off failed.");
+      }
     }
 
     function drawChart(bars, pos) {

@@ -255,7 +255,7 @@ class TestExecutionAndState(unittest.TestCase):
         try:
             runtime.config = BotConfig(mode="PAPER", feed_source="SIMULATOR")
             with patch.dict(os.environ, {"AUTO_START_PAPER": "true"}):
-                with TestClient(app) as client:
+                with TestClient(app, client=("127.0.0.1", 50000)) as client:
                     res = client.get("/api/state")
                     self.assertEqual(res.status_code, 200)
                     data = res.json()

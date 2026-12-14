@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from config import BotConfig
 from costs import rates_from_config, round_trip_charges
 from journal import Journal
+from security import DashboardAuthMiddleware, check_bind_allowed
 from sahi_client import DEFAULT_NIFTY_FREEZE_QTY, MarketSimulator, SahiBrokerAdapter
 from strategy import ActivePosition, CandleAggregator, ClosedTrade, EMASniperStrategy, IST
 
@@ -246,6 +247,10 @@ class BotRuntime:
             errors = self.config.validate()
             if errors:
                 raise ValueError(" | ".join(errors))
+            if self.config.mode == "LIVE" and os.getenv("ALLOW_LIVE_TRADING", "").strip().lower() not in ("1", "true", "yes"):
+                raise ValueError(
+                    "LIVE mode is disabled on this server. Set ALLOW_LIVE_TRADING=true in .env and restart to allow it."
+                )
             if self.config.mode != "LIVE":
                 live_symbol = self._live_open_position_today()
                 if live_symbol:
@@ -1096,7 +1101,9 @@ async def lifespan(_app: FastAPI):
             runtime.stop("Server shutdown")
 
 
-app = FastAPI(title="Sahi EMA 22/44 Intraday Sniper Bot", lifespan=lifespan)
+app = FastAPI(title="Sahi EMA 22/44 Intraday Sniper Bot", lifespan=lifespan, docs_url=None, redoc_url=None,
+              openapi_url=None)
+app.add_middleware(DashboardAuthMiddleware)
 
 
 class ConfigUpdate(BaseModel):
@@ -1165,9 +1172,11 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 if __name__ == "__main__":
     import uvicorn
 
+    bind_host = os.getenv("HOST", "127.0.0.1")
+    check_bind_allowed(bind_host)
     uvicorn.run(
         app,
-        host=os.getenv("HOST", "127.0.0.1"),
+        host=bind_host,
         port=int(os.getenv("PORT", "8000")),
         reload=False,
     )

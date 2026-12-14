@@ -20,6 +20,14 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
 - State is kept per mode and feed (`bot_state_<mode>_<feed>.json`); starting PAPER is refused while today's LIVE state has an open position. On every LIVE connect the position is reconciled with the broker.
 - P&L (PAPER and LIVE) is net of itemised charges (`costs.py`; STT 0.15% on sold premium since 1 Apr 2026). PAPER buys at the ask and sells at the bid.
 
+## Dashboard security (required before exposing it)
+- Every page, API endpoint and the websocket require HTTP Basic auth from `DASHBOARD_USER` / `DASHBOARD_PASSWORD` (12+ characters). Without them, only direct `127.0.0.1` requests are served; requests arriving through a reverse proxy are refused.
+- `python app.py` refuses to bind a non-loopback `HOST` without credentials.
+- POSTs (Start, Stop, Square-off, settings) need the `X-Requested-With: ema-dashboard` header (the dashboard sends it), which blocks cross-site request forgery.
+- 10 failed logins from one client within 5 minutes lock it out for the rest of that window.
+- LIVE mode is refused unless the server has `ALLOW_LIVE_TRADING=true`.
+- Serve it publicly only behind HTTPS (e.g. nginx or Caddy with a certificate); Basic auth over plain HTTP exposes the password.
+
 ## Journals and filter analysis
 Every closed trade is appended to `logs/trades.jsonl` and `logs/trades.csv` (date, LTP/bid/ask vs actual fill at entry and exit, charges, MFE/MAE, whether the R-target was touched, signal features). Every evaluated crossover is appended to `logs/decisions.jsonl` with all checks and the outcome (TAKEN / REJECTED / SKIPPED and why). The files are never rotated or deleted by the bot.
 

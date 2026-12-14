@@ -98,7 +98,7 @@ class TestServerResponsiveness(unittest.TestCase):
         from app import app, runtime
 
         with patch.dict(os.environ, {"AUTO_START_PAPER": "false"}):
-            with TestClient(app) as client:
+            with TestClient(app, client=("127.0.0.1", 50000)) as client:
                 runtime._lock.acquire()
                 try:
                     t = threading.Thread(target=lambda: client.get("/api/state"), daemon=True)

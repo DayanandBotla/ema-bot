@@ -13,6 +13,32 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
   - **Profit-Jump Lock TSL:** Every **₹1,000** profit jump (configurable) ratchets up a real-time locked profit floor.
 - **Risk Guardrails:** **Max Daily Loss** input before start (default **₹5,000**, auto-squares off & halts bot if breached), **Max Trades** unlimited (`0`) by default, **Position Sizing** toggle (`Fixed Lots` or `Capital Based ₹`), and auto square-off at `15:15 IST`.
 
+## Safety behaviour (LIVE)
+- An order whose outcome is unknown (timeout, missing id) is reconciled against broker positions; if positions cannot be read, new entries halt.
+- The exit SELL is sent only after the broker catastrophe SL (SL-MKT) is confirmed cancelled, so the bot cannot double-sell into a short.
+- Failed or partially filled exits stay pending and are retried; a max-loss halt only stops the bot once it is flat. **Stop** squares off first and refuses if the exit fails.
+- State is kept per mode and feed (`bot_state_<mode>_<feed>.json`); starting PAPER is refused while today's LIVE state has an open position. On every LIVE connect the position is reconciled with the broker.
+- P&L (PAPER and LIVE) is net of itemised charges (`costs.py`; STT 0.15% on sold premium since 1 Apr 2026). PAPER buys at the ask and sells at the bid.
+
+## Journals and filter analysis
+Every closed trade is appended to `logs/trades.jsonl` and `logs/trades.csv` (date, LTP/bid/ask vs actual fill at entry and exit, charges, MFE/MAE, whether the R-target was touched, signal features). Every evaluated crossover is appended to `logs/decisions.jsonl` with all checks and the outcome (TAKEN / REJECTED / SKIPPED and why). The files are never rotated or deleted by the bot.
+
+All optional filters run in **shadow mode**: each one is evaluated and logged on every crossover whether its flag is on or off, so one PAPER run on the Sahi feed compares them all on the same signals:
+
+```bash
+python3 analyze_journal.py --mode PAPER          # kept vs would-have-blocked, per filter, after costs
+```
+
+Optional filters (all **off** by default and **not validated on data**): `enable_extension_filter`, `enable_prior_run_filter`, `enable_gap_filter`, `enable_late_entry_cutoff`, `enable_expiry_day_cutoff`, `enable_same_dir_block_after_loss`, `session_aware_atr`, plus `enable_r_target` (fixed target at `target_r_mult` x the signal-candle SL distance) and `sizing_mode="RISK_BASED"`. Under ~100 trades per group, treat any difference as noise.
+
+## Backtest
+```bash
+python3 backtest.py --source sahi --days 365 --split-date 2026-07-01 --folds 4 \
+    --set enable_extension_filter=true --trades-jsonl-out bt.jsonl
+python3 analyze_journal.py --trades bt.jsonl
+```
+Option premiums are **modelled** (Black-Scholes by real days-to-expiry with `--iv` or `--vix-csv`); they are not market prices. Decisions use bar close times like live; costs are itemised; drawdown is mark-to-market.
+
 ## Quick Start
 
 ```bash

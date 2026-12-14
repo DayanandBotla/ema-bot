@@ -191,7 +191,8 @@ class TestExecutionAndState(unittest.TestCase):
         t0 = 1765425000000
         agg.on_tick(25800.0, t0 + 1000)
         self.assertIsNone(agg.flush_if_elapsed(t0 + 299_000))
-        flushed = agg.flush_if_elapsed(t0 + 300_000)
+        self.assertIsNone(agg.flush_if_elapsed(t0 + 301_000))  # 2 s close grace for late ticks
+        flushed = agg.flush_if_elapsed(t0 + 302_000)
         self.assertIsNotNone(flushed)
 
         # Config validation rejects inverted ranges and invalid HH:MM

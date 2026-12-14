@@ -337,6 +337,8 @@ class BotRuntime:
             try:
                 broker = SahiBrokerAdapter(self.config)
                 self.broker = broker
+                with self._lock:
+                    self.aggregator.mark_gap()
                 profile = broker.connect()
                 self.log_event("INFO", f"Authenticated with Sahi API ({profile.get('name', 'Account')}).")
 
@@ -497,6 +499,11 @@ class BotRuntime:
             self._process_closed_candle(closed, now_ist)
 
     def _process_closed_candle(self, closed: Any, now_ist: datetime) -> None:
+        if getattr(closed, "partial", False) and self.broker is not None and self.broker.nifty_instrument_id:
+            repaired = self.broker.fetch_bar(self.broker.nifty_instrument_id, closed.timestamp_ms, self.config.timeframe_min)
+            if repaired is not None:
+                self.log_event("INFO", f"Partial bar {closed.to_dict()['time_ist']} repaired from history.", now_ist)
+                closed = repaired
         outcome = self.strategy.on_candle_close(closed)
         exit_reason = outcome["exit_reason"]
         decision = outcome["entry_decision"]
@@ -511,6 +518,11 @@ class BotRuntime:
         elif decision.action in ("BUY_CE", "BUY_PE"):
             if self.strategy.position is not None or self._order_in_flight:
                 self._journal_decision(decision, closed, now_ist, "SKIPPED: position already open")
+                return
+            if getattr(closed, "partial", False):
+                why = "partial bar (bot started or reconnected mid-bar; high/low unreliable)"
+                self.log_event("WARN", f"Signal skipped ({decision.action}): {why}", now_ist)
+                self._journal_decision(decision, closed, now_ist, f"SKIPPED: {why}")
                 return
             allowed, why = self.strategy.can_enter_new_trade(now_ist)
             if not allowed:

@@ -142,9 +142,13 @@ class SahiBrokerAdapter:
                         break
 
         rows = raw.get("candles", raw.get("data", [])) if isinstance(raw, dict) else (raw or [])
+        return self._parse_candle_rows(rows, is_paise)
+
+    @staticmethod
+    def _parse_candle_rows(rows: Any, is_paise: bool = True) -> list[Candle]:
         scale = 100.0 if is_paise else 1.0
         by_ts: dict[int, Candle] = {}
-        for r in rows:
+        for r in rows or []:
             if isinstance(r, (list, tuple)) and len(r) >= 5:
                 ts_ms = int(r[0])
                 o, h, l, c = float(r[1]), float(r[2]), float(r[3]), float(r[4])
@@ -159,7 +163,7 @@ class SahiBrokerAdapter:
             else:
                 continue
 
-            if ts_ms <= 0 or min(o, h, l, c) <= 0:
+            if ts_ms <= 0 or min(o, h, l, c) <= 0 or h < max(o, c) or l > min(o, c):
                 continue
             by_ts[ts_ms] = Candle(
                 timestamp_ms=ts_ms,
@@ -170,6 +174,23 @@ class SahiBrokerAdapter:
                 volume=vol,
             )
         return [by_ts[ts] for ts in sorted(by_ts)]
+
+    def fetch_bar(self, instrument_id: int, bar_start_ms: int, timeframe_min: int = 5) -> Optional[Candle]:
+        """Completed historical bar starting at `bar_start_ms`, used to repair a partial live bar."""
+        if self.api is None or not hasattr(self.api, "get_candles"):
+            return None
+        try:
+            raw = self.api.get_candles(
+                instrument_id, f"{timeframe_min}m", bar_start_ms, bar_start_ms + timeframe_min * 60_000 - 1
+            )
+        except Exception as exc:
+            logger.warning("Backfill of bar %s failed: %s", bar_start_ms, exc)
+            return None
+        rows = raw.get("candles", []) if isinstance(raw, dict) else (raw or [])
+        for c in self._parse_candle_rows(rows):
+            if c.timestamp_ms == bar_start_ms:
+                return c
+        return None
 
     def get_quote_snapshot(self, instrument_id: int) -> dict[str, Optional[float]]:
         """Fetches LTP and optional bid/ask spread% for an instrument."""

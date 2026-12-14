@@ -18,6 +18,9 @@ class Candle:
     low: float
     close: float
     volume: float = 0.0
+    # True when the bar is known to be missing ticks (bot started or reconnected mid-bar):
+    # its close is right, but open/high/low may not be.
+    partial: bool = False
 
     @property
     def range_pts(self) -> float:
@@ -255,19 +258,37 @@ def compute_adx_series(candles: list[Candle], period: int = 14) -> list[Optional
 
 
 class CandleAggregator:
-    """Aggregates live spot ticks into exact N-minute OHLC candles aligned to exchange clock."""
+    """
+    Aggregates live spot ticks into exact N-minute OHLC candles aligned to exchange clock.
 
-    def __init__(self, timeframe_min: int = 5):
+    - A bar whose first tick arrives more than `partial_grace_ms` after the bar start is
+      marked partial (its open/high/low miss earlier ticks).
+    - The wall-clock flush waits `close_grace_ms` past the boundary so late exchange-
+      timestamped ticks of the closing bar are not cut off.
+    """
+
+    def __init__(self, timeframe_min: int = 5, partial_grace_ms: int = 10_000, close_grace_ms: int = 2_000):
         self.timeframe_ms = timeframe_min * 60 * 1000
+        self.partial_grace_ms = partial_grace_ms
+        self.close_grace_ms = close_grace_ms
         self.current: Optional[Candle] = None
 
     def _bucket_start(self, ts_ms: int) -> int:
         return (ts_ms // self.timeframe_ms) * self.timeframe_ms
 
+    def _new_candle(self, bucket: int, price: float, ts_ms: int, volume: float) -> Candle:
+        partial = (ts_ms - bucket) > self.partial_grace_ms
+        return Candle(bucket, price, price, price, price, volume, partial=partial)
+
+    def mark_gap(self) -> None:
+        """Called on feed reconnect: the bar in progress may be missing ticks."""
+        if self.current is not None:
+            self.current.partial = True
+
     def on_tick(self, price: float, ts_ms: int, volume: float = 0.0) -> Optional[Candle]:
         bucket = self._bucket_start(ts_ms)
         if self.current is None:
-            self.current = Candle(bucket, price, price, price, price, volume)
+            self.current = self._new_candle(bucket, price, ts_ms, volume)
             return None
         if bucket == self.current.timestamp_ms:
             self.current.high = max(self.current.high, price)
@@ -277,15 +298,15 @@ class CandleAggregator:
             return None
         if bucket > self.current.timestamp_ms:
             closed = self.current
-            self.current = Candle(bucket, price, price, price, price, volume)
+            self.current = self._new_candle(bucket, price, ts_ms, volume)
             return closed
         return None
 
     def flush_if_elapsed(self, now_ms: int) -> Optional[Candle]:
-        """Emits the active bar once wall-clock time enters the next timeframe bucket."""
+        """Emits the active bar once wall-clock time is `close_grace_ms` into the next bucket."""
         if self.current is None:
             return None
-        if self._bucket_start(now_ms) > self.current.timestamp_ms:
+        if self._bucket_start(now_ms - self.close_grace_ms) > self.current.timestamp_ms:
             closed = self.current
             self.current = None
             return closed

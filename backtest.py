@@ -441,6 +441,8 @@ def main() -> None:
     p.add_argument("--trades-out", help="Write per-trade CSV here.")
     p.add_argument("--trades-jsonl-out", help="Write per-trade JSONL with signal features (for analyze_journal.py).")
     p.add_argument("--decisions-out", help="Write per-crossover JSONL here (shadow filter analysis).")
+    p.add_argument("--bars-out", help="Write the loaded 5-min bars as JSONL (bars.jsonl format) for "
+                                      "analyze_journal.py --bars, e.g. to compare follow-up rules on a year of data.")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="Override any BotConfig field, e.g. --set enable_extension_filter=true")
     args = p.parse_args()
@@ -475,6 +477,12 @@ def main() -> None:
         if not args.csv:
             raise SystemExit("Provide --csv path/to/nifty_5m.csv or use --source sahi")
         candles = load_candles_from_csv(args.csv)
+    if args.bars_out:
+        feed = "SAHI" if args.source == "sahi" else "CSV"
+        with open(args.bars_out, "w", encoding="utf-8") as f:
+            for c in candles:
+                f.write(json.dumps({"ts_ms": c.timestamp_ms, "source": "history", "feed": feed, "open": c.open,
+                                    "high": c.high, "low": c.low, "close": c.close, "volume": c.volume}) + "\n")
 
     pricer = OptionPricer(cfg, mode=args.pricing, iv=args.iv,
                           vix=load_vix_series(args.vix_csv) if args.vix_csv else None,

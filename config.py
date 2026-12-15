@@ -79,6 +79,10 @@ class BotConfig:
     enable_expiry_day_cutoff: bool = False     # F4: no entries on weekly expiry day after expiry_day_cutoff_ist
     expiry_day_cutoff_ist: str = "11:00"
     enable_same_dir_block_after_loss: bool = False  # Anti-FOMO: after a loss, same direction blocked until an opposite cross
+    # No-chase cap: skip any entry (crossover or follow-up) whose close is more than max_chase_atr x ATR
+    # beyond EMA 22. Differs from F1 (extension), which measures from EMA 44 at 1.25 ATR.
+    enable_no_chase_cap: bool = False
+    max_chase_atr: float = 1.0
 
     # Optional fixed target in R multiples of the signal-candle SL distance (off = "let it run")
     enable_r_target: bool = False
@@ -163,6 +167,8 @@ class BotConfig:
             errors.append("Cost rates and paper slippage cannot be negative.")
         if min(self.max_extension_atr, self.max_prior_run_atr, self.max_gap_pct) <= 0 or self.prior_run_bars < 1:
             errors.append("Phase 2 filter thresholds must be positive (prior_run_bars >= 1).")
+        if self.max_chase_atr <= 0:
+            errors.append("Max chase (ATR multiple) must be greater than 0.")
         if self.target_r_mult <= 0:
             errors.append("Target R multiple must be greater than 0.")
         if self.max_spread_pct < 0:

@@ -633,7 +633,7 @@ class EMASniperStrategy:
 
         # 9. Phase 2 filters. Every filter is evaluated and recorded on every crossover
         #    (shadow mode); only filters whose flag is on can block the entry.
-        shadow = self._shadow_filters(candle, direction, c44, atr_val, range_atr, adx_val, s44_ok)
+        shadow = self._shadow_filters(candle, direction, c22, c44, atr_val, range_atr, adx_val, s44_ok)
         shadow_block = False
         for name, info in shadow.items():
             if info["enforced"]:
@@ -688,6 +688,7 @@ class EMASniperStrategy:
         self,
         candle: Candle,
         direction: str,
+        ema22: float,
         ema44: float,
         atr_val: Optional[float],
         range_atr: Optional[float],
@@ -724,6 +725,13 @@ class EMASniperStrategy:
         add("extension", "Extension from EMA44 (ATR)", cfg.enable_extension_filter,
             ext is not None and ext > cfg.max_extension_atr,
             f"|close-EMA44| = {ext:.2f} ATR (max {cfg.max_extension_atr:.2f})" if ext is not None else "ATR unavailable")
+
+        # No-chase cap: a close stretched far beyond EMA 22 in the trade direction is a chase entry.
+        # Only the stretch in the trade direction counts; a close on the wrong side of EMA 22 is not a chase.
+        chase = sign * (candle.close - ema22) / atr_val if atr_val else None
+        add("no_chase", "No-chase cap (close vs EMA22, ATR)", cfg.enable_no_chase_cap,
+            chase is not None and chase > cfg.max_chase_atr,
+            f"close-EMA22 = {chase:+.2f} ATR (max {cfg.max_chase_atr:.2f})" if chase is not None else "ATR unavailable")
 
         # F2. Prior run: the move in the trade direction over the last N bars, before this cross
         n = max(1, int(cfg.prior_run_bars))

@@ -98,7 +98,7 @@ class SignalDecision:
 
 
 # Follow-up rules in priority order: when several enabled rules trigger on the same bar, the first wins.
-FOLLOWUP_RULES = ("confirm",)
+FOLLOWUP_RULES = ("pullback", "confirm")
 
 
 @dataclass
@@ -114,6 +114,9 @@ class EntryWindow:
     last_spread: float  # EMA22 - EMA44 on the latest evaluated bar
     bars_elapsed: int = 0
     first_trigger_bar: dict = field(default_factory=dict)  # rule -> window bar of its first trigger
+    pullback_touched: bool = False
+    pullback_extreme: Optional[float] = None  # lowest low (CE) / highest high (PE) since the first touch
+    pullback_void: bool = False  # a close beyond EMA 44 against the trend voids the pullback setup
 
     def to_dict(self) -> dict:
         return {
@@ -126,6 +129,9 @@ class EntryWindow:
             "cross_action": self.cross_action,
             "bars_elapsed": self.bars_elapsed,
             "first_trigger_bar": dict(self.first_trigger_bar),
+            "pullback_touched": self.pullback_touched,
+            "pullback_extreme": round(self.pullback_extreme, 2) if self.pullback_extreme is not None else None,
+            "pullback_void": self.pullback_void,
         }
 
 
@@ -937,6 +943,31 @@ class EMASniperStrategy:
             self._default_sl(w.direction, candle),
             f"score {q['score']}, spread {'widening' if widening else 'not widening'}"
             + (f"; failed: {', '.join(failed)}" if failed else ""))
+
+        # Rules other than confirmation do not require the cross-bar quality gates, but an enforced
+        # Phase 2 filter (incl. the no-chase cap) and the anti-FOMO range/ATR gate still block them.
+        common_block = [info["label"] for info in q["features"]["shadow_filters"].values()
+                        if info["enforced"] and info["would_block"]]
+        if cfg.enable_max_candle_atr_filter and not q["atr_ok"]:
+            common_block.append("Anti-FOMO Range/ATR")
+
+        # Pullback into the EMA22-EMA44 zone, then a close back in the trend direction.
+        adverse = candle.low if w.direction == "CE" else candle.high
+        if sign * (candle.close - c44) < 0:
+            w.pullback_void = True
+        if sign * (adverse - c22) <= 0:
+            w.pullback_touched = True
+        if w.pullback_touched:
+            w.pullback_extreme = adverse if w.pullback_extreme is None else (
+                min(w.pullback_extreme, adverse) if w.direction == "CE" else max(w.pullback_extreme, adverse))
+        pb_trig = w.pullback_touched and not w.pullback_void and q["dir_ok"] and q["body_ok"] and q["rng_ok"]
+        buf = cfg.sl_buffer_pts
+        pb_ext = w.pullback_extreme if w.pullback_extreme is not None else adverse
+        add("pullback", cfg.enable_pullback_entry, pb_trig, common_block if pb_trig else [],
+            pb_ext - buf if w.direction == "CE" else pb_ext + buf,
+            ("void (closed beyond EMA44)" if w.pullback_void else
+             f"touched EMA22, extreme {pb_ext:.1f}" if w.pullback_touched else "no pullback to EMA22 yet")
+            + f"; body {candle.body_ratio * 100:.0f}%, close {'beyond' if q['dir_ok'] else 'not beyond'} EMA22")
 
         expired = w.bars_elapsed >= n_max
         status = "expired" if expired else "armed"

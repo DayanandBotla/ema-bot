@@ -158,3 +158,60 @@ class TestEntryWindow(unittest.TestCase):
         self.assertEqual(out["entry_decision"].action, "BUY_CE")
         self.assertIsNone(out["exit_reason"])
         self.assertEqual(dr.s.last_loss_direction, "PE")
+
+
+class TestPullbackEntry(unittest.TestCase):
+    def dip_bar(self, dr, low_below=5.0, close_above=10.0, open_above=2.0):
+        e22 = dr.s.latest_ema22
+        return dr.bar(e22 + open_above, e22 + close_above + 1, e22 - low_below, e22 + close_above)
+
+    def test_dip_to_ema22_and_close_back_enters_with_stop_beyond_pullback_low(self):
+        cfg = replace(STRICT, enable_pullback_entry=True)
+        dr = Driver(cfg)
+        dr.weak_ce_cross()
+        d = dr.up(6, 10)
+        self.assertFalse(rules(d)["pullback"]["triggered"])  # no touch of EMA22 yet
+        e22 = dr.s.latest_ema22
+        # touch bar: dips to EMA22 - 8 but closes bearish -> touch recorded, no trigger
+        d = dr.bar(e22 + 4, e22 + 5, e22 - 8, e22 + 1)
+        self.assertEqual(d.action, "WAIT")
+        self.assertTrue(d.features["followup"]["window"]["pullback_touched"])
+        self.assertFalse(rules(d)["pullback"]["triggered"])
+        touch_low = e22 - 8
+        d = self.dip_bar(dr, low_below=3.0)
+        self.assertEqual(d.action, "BUY_CE")
+        self.assertEqual(d.entry_rule, "pullback")
+        self.assertAlmostEqual(d.sl_level, round(touch_low - cfg.sl_buffer_pts, 2))
+        # the stop sits beyond the pullback extreme, below the trigger candle's own low
+        self.assertLess(d.sl_level, d.candle.low - cfg.sl_buffer_pts)
+
+    def test_close_beyond_ema44_voids_the_pullback(self):
+        dr = Driver(replace(STRICT, enable_pullback_entry=True))
+        dr.weak_ce_cross()
+        e44 = dr.s.latest_ema44
+        d = dr.bar(e44 + 3, e44 + 4, e44 - 9, e44 - 1)  # closes under EMA44 while EMA22 stays above
+        if d.features["followup"]["status"].startswith("cancelled"):
+            self.skipTest("bar uncrossed the EMAs in this fixture")
+        self.assertTrue(d.features["followup"]["window"]["pullback_void"])
+        d = self.dip_bar(dr)
+        self.assertNotEqual(d.action, "BUY_CE")
+        self.assertFalse(rules(d)["pullback"]["triggered"])
+
+    def test_enforced_no_chase_blocks_pullback_trigger(self):
+        dr = Driver(replace(STRICT, enable_pullback_entry=True, enable_no_chase_cap=True, max_chase_atr=0.01))
+        dr.weak_ce_cross()
+        d = self.dip_bar(dr)
+        r = rules(d)["pullback"]
+        self.assertTrue(r["triggered"])
+        self.assertFalse(r["would_enter"])
+        self.assertIn("No-chase cap (close vs EMA22, ATR)", r["blocked_by"])
+        self.assertEqual(d.action, "WAIT")
+
+    def test_pullback_has_priority_over_confirm_on_the_same_bar(self):
+        dr = Driver(replace(STRICT, enable_pullback_entry=True, enable_confirm_window_entry=True))
+        dr.weak_ce_cross()
+        e22 = dr.s.latest_ema22
+        d = dr.bar(e22 - 1, e22 + 21, e22 - 3, e22 + 20)  # dips under EMA22, strong close: both rules
+        self.assertTrue(rules(d)["confirm"]["would_enter"])
+        self.assertEqual(d.action, "BUY_CE")
+        self.assertEqual(d.entry_rule, "pullback")

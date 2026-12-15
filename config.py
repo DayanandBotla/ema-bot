@@ -90,6 +90,10 @@ class BotConfig:
     # only rules switched on can enter. All OFF by default and NOT validated on data.
     followup_window_bars: int = 6
     enable_confirm_window_entry: bool = False  # first later bar that passes every cross-bar gate, spread widening
+    # Pullback: price dips back to EMA 22 (low <= EMA22 for CE), then a bar closes back beyond EMA 22 in the
+    # trend direction with body >= min_body_ratio and a sane range. A close beyond EMA 44 voids it.
+    # Stop: beyond the pullback extreme -/+ sl_buffer_pts.
+    enable_pullback_entry: bool = False
 
     # Optional fixed target in R multiples of the signal-candle SL distance (off = "let it run")
     enable_r_target: bool = False

@@ -418,6 +418,7 @@ class BotRuntime:
                             merged.setdefault(c.timestamp_ms, c)
                         ordered = [merged[ts] for ts in sorted(merged)]
                         self.strategy.load_history(ordered)
+                        self._journal_bars(warmup, "history")
                         self.last_spot = ordered[-1].close
                         self.log_event("INFO", f"Loaded {len(warmup)} historical 5-min NIFTY candles from Sahi.")
                     else:
@@ -572,6 +573,17 @@ class BotRuntime:
         record["features"] = decision.features
         self._journal().record_decision(record)
 
+    def _journal_bars(self, candles: list, source: str) -> None:
+        """Bars from the real feed only; simulator bars are worthless for analysis."""
+        if self.config.feed_source != "SAHI":
+            return
+        self._journal().record_bars([
+            {"ts_ms": c.timestamp_ms, "source": source, "feed": self.config.feed_source,
+             "partial": bool(getattr(c, "partial", False)), "open": c.open, "high": c.high,
+             "low": c.low, "close": c.close, "volume": c.volume}
+            for c in candles
+        ])
+
     def _handle_spot_tick(self, spot: float, ts_ms: int, now_ist: datetime) -> None:
         with self._lock:
             if self.config.feed_source == "SAHI":
@@ -616,6 +628,7 @@ class BotRuntime:
             if repaired is not None:
                 self.log_event("INFO", f"Partial bar {closed.to_dict()['time_ist']} repaired from history.", now_ist)
                 closed = repaired
+        self._journal_bars([closed], "live")
         outcome = self.strategy.on_candle_close(closed)
         exit_reason = outcome["exit_reason"]
         decision = outcome["entry_decision"]

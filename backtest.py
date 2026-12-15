@@ -260,7 +260,8 @@ def run_backtest(
         return pricer.price(option_type=pos.option_type, strike=pos.strike, expiry=trade_meta["expiry"],
                             entry_spot=pos.entry_spot, entry_ts_ms=trade_meta["entry_ts"], spot=spot, ts_ms=ts_ms)
 
-    def finalize(raw_px: float, reason: str, ts_ms: int, locked_tsl: bool = False) -> None:
+    def finalize(raw_px: float, reason: str, ts_ms: int, locked_tsl: bool = False,
+                 exit_spot: Optional[float] = None) -> None:
         nonlocal total_charges, total_slippage, realized
         pos = strat.position
         if pos is None:
@@ -273,6 +274,8 @@ def run_backtest(
         held = (ts_ms - trade_meta["entry_ts"]) / 60_000.0
         meta = dict(trade_meta)
         mfe, mae, touched = pos.mfe_spot_pts, pos.mae_spot_pts, pos.target_touched
+        sign = 1.0 if pos.option_type == "CE" else -1.0
+        entry_spot, sl_spot = pos.entry_spot, pos.sl_spot_level
         t = strat.close_position(fill, reason, dt, extra_cost_rs=charges)
         if t is None:
             return
@@ -285,6 +288,9 @@ def run_backtest(
             "charges_rs": charges, "pnl_rs": round(t.pnl_rs, 2), "exit_reason": t.exit_reason,
             "held_min": round(held, 1), "dte": meta["dte"], "mfe_spot_pts": round(mfe, 2),
             "mae_spot_pts": round(mae, 2), "target_touched": touched, "signal_features": meta.get("features", {}),
+            "entry_rule": meta.get("entry_rule", "cross"), "entry_spot": round(entry_spot, 2),
+            "sl_spot": round(sl_spot, 2), "exit_spot": round(exit_spot, 2) if exit_spot is not None else None,
+            "spot_pts": round(sign * (exit_spot - entry_spot), 2) if exit_spot is not None else None,
         })
 
     for candle in candles:
@@ -297,7 +303,7 @@ def run_backtest(
             if strat.position is not None:  # data gap: close at the last known bar
                 last = strat.candles[-1]
                 finalize(opt_px(last.close, last.timestamp_ms + bar_ms), "Session End Close (data gap)",
-                         last.timestamp_ms + bar_ms)
+                         last.timestamp_ms + bar_ms, exit_spot=last.close)
             current_day = day
             strat.reset_daily_state()
 
@@ -310,13 +316,13 @@ def run_backtest(
             for spot in (adverse, favourable):
                 target_reason = strat.on_spot_price(spot)
                 if target_reason and spot == favourable and pos.target_spot_level is not None:
-                    finalize(opt_px(pos.target_spot_level, close_ts), target_reason, close_ts)
+                    finalize(opt_px(pos.target_spot_level, close_ts), target_reason, close_ts, exit_spot=pos.target_spot_level)
                     done = True
                     break
                 tick_exit = strat.on_option_tick(opt_px(spot, close_ts))
                 if tick_exit:
                     finalize(opt_px(spot, close_ts), tick_exit, close_ts,
-                             locked_tsl="Profit-Jump TSL Triggered" in tick_exit)
+                             locked_tsl="Profit-Jump TSL Triggered" in tick_exit, exit_spot=spot)
                     done = True
                     break
             if not done and strat.position is not None:
@@ -325,11 +331,11 @@ def run_backtest(
         outcome = strat.on_candle_close(candle)
         exit_reason, decision = outcome["exit_reason"], outcome["entry_decision"]
         if exit_reason and strat.position is not None:
-            finalize(opt_px(candle.close, close_ts), exit_reason, close_ts)
+            finalize(opt_px(candle.close, close_ts), exit_reason, close_ts, exit_spot=candle.close)
 
         # Square-off at the close of the bar ending at/after 15:15 (live squares off at the 15:15 tick)
         if strat.position is not None and close_dt.strftime("%H:%M") >= config.square_off_ist:
-            finalize(opt_px(candle.close, close_ts), f"Auto Square-Off ({config.square_off_ist} IST)", close_ts)
+            finalize(opt_px(candle.close, close_ts), f"Auto Square-Off ({config.square_off_ist} IST)", close_ts, exit_spot=candle.close)
 
         if decision.direction is not None or decision.entry_rule == "window":
             outcome_label: Optional[str] = "WINDOW" if decision.entry_rule == "window" else None
@@ -379,7 +385,7 @@ def run_backtest(
 
     if strat.position is not None and candles:
         last = candles[-1]
-        finalize(opt_px(last.close, last.timestamp_ms + bar_ms), "End of Dataset Close", last.timestamp_ms + bar_ms)
+        finalize(opt_px(last.close, last.timestamp_ms + bar_ms), "End of Dataset Close", last.timestamp_ms + bar_ms, exit_spot=last.close)
 
     summary = summarize(trades, "all")
     net = summary["net_pnl_rs"]

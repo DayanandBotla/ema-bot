@@ -16,10 +16,14 @@ class BotConfig:
     sahi_totp_secret: str = ""
 
     # Position sizing
-    sizing_mode: Literal["FIXED_LOTS", "CAPITAL_BASED"] = "FIXED_LOTS"
+    sizing_mode: Literal["FIXED_LOTS", "CAPITAL_BASED", "RISK_BASED"] = "FIXED_LOTS"
     lots: int = 1
     capital_rs: float = 50000.0
     default_lot_size: int = 65  # Updated dynamically from Sahi scrip master
+    # RISK_BASED: lots = floor(risk_per_trade_rs / (SL distance pts x assumed_option_delta x lot size));
+    # the trade is skipped when that is below 1 lot.
+    risk_per_trade_rs: float = 1500.0
+    assumed_option_delta: float = 0.5
 
     # Risk limits (Max trades: 0 = unlimited; Max loss default ₹5,000)
     max_daily_loss_rs: float = 5000.0
@@ -37,13 +41,19 @@ class BotConfig:
     max_recent_crosses: int = 1        # Anti-chop: max crosses in last 6 bars
     chop_lookback_bars: int = 6
     min_ema_slope_pts: float = 1.0     # Minimum EMA 22 directional slope
-    touch_tolerance_pts: float = 0.75  # Allows touch-and-break confirmation
+    touch_tolerance_pts: float = 0.75  # Allows touch-and-break confirmation (only when require_true_cross=False)
+    # Fix: a cross must be a real sign change of (EMA22 - EMA44). With False, the tolerance lets the bar
+    # after a cross fire the same signal again (a later, more extended second chance).
+    require_true_cross: bool = True
     min_quality_score: int = 100       # 0-100 minimum score to fire entry (100 = all 5 checks pass)
     require_ema44_slope: bool = True   # Gate: EMA 44 must slope in trade direction
     ema44_slope_lookback: int = 3      # Lookback bars for EMA 44 slope check
     enable_max_candle_atr_filter: bool = True   # Anti-FOMO: reject crossover spikes > mult * ATR
     max_candle_atr_mult: float = 1.60
     atr_period: int = 14
+    # Exclude the overnight gap from true range on each session's first bar (affects ATR and ADX).
+    # Off by default: it changes existing filter values and has not been measured.
+    session_aware_atr: bool = False
     enable_adx_filter: bool = True              # No-trade chop filter: require ADX >= min_adx
     min_adx: float = 18.0
     adx_period: int = 14
@@ -54,6 +64,26 @@ class BotConfig:
     max_losses_per_day: int = 2                 # Daily loss-count cap (0 = unlimited)
     max_spread_pct: float = 1.5                 # Live SAHI option bid-ask spread cap % (0 = disabled)
 
+    # ---- Phase 2 filters: all OFF by default and NOT validated on data. Each is evaluated and written to
+    # logs/decisions.jsonl on every crossover (shadow mode) whether on or off, for A/B analysis.
+    enable_extension_filter: bool = False      # F1: skip if |close - EMA44| > max_extension_atr x ATR
+    max_extension_atr: float = 1.25
+    enable_prior_run_filter: bool = False      # F2: skip if the last prior_run_bars already moved > x ATR
+    prior_run_bars: int = 6
+    max_prior_run_atr: float = 2.0
+    enable_gap_filter: bool = False            # F6: on a gap day (|gap| >= max_gap_pct) skip until gap_skip_until_ist
+    max_gap_pct: float = 0.5
+    gap_skip_until_ist: str = "09:45"
+    enable_late_entry_cutoff: bool = False     # F5: no entries after late_entry_cutoff_ist (bar close time)
+    late_entry_cutoff_ist: str = "14:00"
+    enable_expiry_day_cutoff: bool = False     # F4: no entries on weekly expiry day after expiry_day_cutoff_ist
+    expiry_day_cutoff_ist: str = "11:00"
+    enable_same_dir_block_after_loss: bool = False  # Anti-FOMO: after a loss, same direction blocked until an opposite cross
+
+    # Optional fixed target in R multiples of the signal-candle SL distance (off = "let it run")
+    enable_r_target: bool = False
+    target_r_mult: float = 2.0
+
     # Stop-loss & trailing exits ("Let Chart Move Run" defaults: TSL Off, EMA22 Trail Off)
     sl_buffer_pts: float = 3.0         # Buffer beyond signal candle low/high
     sl_on_candle_close: bool = True    # Trigger signal-candle SL on 5-min close
@@ -63,11 +93,31 @@ class BotConfig:
     profit_lock_gap_rs: float = 500.0    # Distance behind jump step (when enabled)
     broker_catastrophe_sl_pct: float = 30.0  # Hard broker SL safety net in LIVE mode
 
+    # Transaction costs (itemised; see costs.py). Deducted from PAPER and LIVE P&L and the daily loss check.
+    brokerage_per_order_rs: float = 20.0
+    stt_sell_pct: float = 0.15
+    exchange_txn_pct: float = 0.03503
+    sebi_fee_pct: float = 0.0001
+    stamp_duty_buy_pct: float = 0.003
+    gst_pct: float = 18.0
+    # PAPER fills: buy at ask / sell at bid when the quote has them, else LTP -/+ this many option points
+    paper_slippage_pts: float = 0.5
+
+    # Durable journals (trades.jsonl / trades.csv / decisions.jsonl); relative paths are under the app folder
+    journal_dir: str = "logs"
+
     # Intraday session timing (IST)
     entry_start_ist: str = "09:20"
     entry_end_ist: str = "14:45"
     square_off_ist: str = "15:15"
     use_next_expiry_after_1300: bool = True
+    # NSE trading holidays, comma-separated YYYY-MM-DD (watchdog stays quiet; expiry calendar shifts)
+    market_holidays: str = ""
+    # Stop after this many consecutive Sahi connect failures (0 = retry forever)
+    max_connect_failures: int = 10
+
+    def holiday_set(self) -> set[str]:
+        return {d.strip() for d in self.market_holidays.split(",") if d.strip()}
 
     def to_public_dict(self) -> dict:
         data = asdict(self)
@@ -86,6 +136,10 @@ class BotConfig:
             errors.append("Lots must be at least 1.")
         if self.sizing_mode == "CAPITAL_BASED" and self.capital_rs < 5000:
             errors.append("Capital must be at least ₹5,000.")
+        if self.sizing_mode == "RISK_BASED" and self.risk_per_trade_rs <= 0:
+            errors.append("Risk per trade must be greater than ₹0.")
+        if not (0.05 <= self.assumed_option_delta <= 1.0):
+            errors.append("Assumed option delta must be between 0.05 and 1.0.")
         if self.ema_fast >= self.ema_slow:
             errors.append("Fast EMA must be smaller than Slow EMA.")
         if not (0 <= self.min_quality_score <= 100):
@@ -104,6 +158,13 @@ class BotConfig:
             errors.append("Min ADX cannot be negative.")
         if self.cooldown_bars_after_loss < 0 or self.max_losses_per_day < 0:
             errors.append("Cooldown bars and max losses per day cannot be negative.")
+        if min(self.brokerage_per_order_rs, self.stt_sell_pct, self.exchange_txn_pct, self.sebi_fee_pct,
+               self.stamp_duty_buy_pct, self.gst_pct, self.paper_slippage_pts) < 0:
+            errors.append("Cost rates and paper slippage cannot be negative.")
+        if min(self.max_extension_atr, self.max_prior_run_atr, self.max_gap_pct) <= 0 or self.prior_run_bars < 1:
+            errors.append("Phase 2 filter thresholds must be positive (prior_run_bars >= 1).")
+        if self.target_r_mult <= 0:
+            errors.append("Target R multiple must be greater than 0.")
         if self.max_spread_pct < 0:
             errors.append("Max spread % cannot be negative.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:
@@ -117,12 +178,20 @@ class BotConfig:
             ("square_off_ist", self.square_off_ist),
             ("midday_skip_start_ist", self.midday_skip_start_ist),
             ("midday_skip_end_ist", self.midday_skip_end_ist),
+            ("gap_skip_until_ist", self.gap_skip_until_ist),
+            ("late_entry_cutoff_ist", self.late_entry_cutoff_ist),
+            ("expiry_day_cutoff_ist", self.expiry_day_cutoff_ist),
         ):
             if not hhmm_re.match(val):
                 errors.append(f"{label} must be HH:MM (24h).")
         if hhmm_re.match(self.entry_start_ist) and hhmm_re.match(self.entry_end_ist) and hhmm_re.match(self.square_off_ist):
             if not (self.entry_start_ist < self.entry_end_ist <= self.square_off_ist):
                 errors.append("Session times must satisfy entry_start_ist < entry_end_ist <= square_off_ist.")
+        for d in self.holiday_set():
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+                errors.append(f"market_holidays entry '{d}' must be YYYY-MM-DD.")
+        if self.max_connect_failures < 0:
+            errors.append("max_connect_failures cannot be negative.")
         if self.mode == "LIVE" and self.feed_source != "SAHI":
             errors.append("LIVE mode requires feed_source='SAHI'.")
         if self.feed_source == "SAHI" and (not self.sahi_key_id or not self.sahi_secret):

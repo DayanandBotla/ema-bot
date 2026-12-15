@@ -260,6 +260,7 @@
             <select id="sizing_mode" onchange="toggleSizingInputs()">
               <option value="FIXED_LOTS" selected>Fixed Lots</option>
               <option value="CAPITAL_BASED">Capital Based (₹)</option>
+              <option value="RISK_BASED">Risk per Trade (₹, sized to SL)</option>
             </select>
           </div>
           <div class="field" id="lotsWrap">
@@ -269,6 +270,10 @@
           <div class="field" id="capWrap" style="display:none;">
             <label>Capital (₹)</label>
             <input id="capital_rs" type="number" min="5000" step="5000" value="50000" />
+          </div>
+          <div class="field" id="riskWrap" style="display:none;">
+            <label>Risk per Trade (₹)</label>
+            <input id="risk_per_trade_rs" type="number" min="100" step="100" value="1500" />
           </div>
         </div>
       </div>
@@ -453,6 +458,7 @@
       const mode = document.getElementById("sizing_mode").value;
       document.getElementById("lotsWrap").style.display = mode === "FIXED_LOTS" ? "flex" : "none";
       document.getElementById("capWrap").style.display = mode === "CAPITAL_BASED" ? "flex" : "none";
+      document.getElementById("riskWrap").style.display = mode === "RISK_BASED" ? "flex" : "none";
     }
 
     function syncPreview() {
@@ -483,6 +489,7 @@
         sizing_mode: document.getElementById("sizing_mode").value,
         lots: Number(document.getElementById("lots").value),
         capital_rs: Number(document.getElementById("capital_rs").value),
+        risk_per_trade_rs: Number(document.getElementById("risk_per_trade_rs").value),
         enable_ema22_trail: document.getElementById("enable_ema22_trail").checked,
         enable_profit_jump_tsl: document.getElementById("enable_profit_jump_tsl").checked,
         profit_jump_step_rs: Number(document.getElementById("profit_jump_step_rs").value),
@@ -520,7 +527,7 @@
       if (cfg.mode === "LIVE" && !confirm("Start bot in LIVE mode with REAL Sahi orders?")) return;
       const res = await fetch("/api/start", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Requested-With": "ema-dashboard" },
         body: JSON.stringify({ data: cfg }),
       });
       if (!res.ok) {
@@ -530,12 +537,20 @@
     }
 
     async function stopBot() {
-      await fetch("/api/stop", { method: "POST" });
+      const res = await fetch("/api/stop", { method: "POST", headers: { "X-Requested-With": "ema-dashboard" } });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showError(err.detail || "Stop failed.");
+      }
     }
 
     async function squareOff() {
       if (!confirm("Square off active position immediately?")) return;
-      await fetch("/api/square-off", { method: "POST" });
+      const res = await fetch("/api/square-off", { method: "POST", headers: { "X-Requested-With": "ema-dashboard" } });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showError(err.detail || "Square-off failed.");
+      }
     }
 
     function drawChart(bars, pos) {
@@ -715,11 +730,35 @@
       drawChart(state.chart_bars, state.position);
     }
 
+    let wsStopped = false;
+    let wsDelay = 1500;
+    function showSignInAgain(status) {
+      wsStopped = true;
+      const msg = status === 429
+        ? "Too many failed sign-ins from this network. Wait 5 minutes, then reload this page."
+        : "Your session is no longer signed in (password changed or wrong). Reload this page to sign in again.";
+      showError(msg);
+    }
     function connectWS() {
+      if (wsStopped) return;
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      let opened = false;
+      ws.onopen = () => { opened = true; wsDelay = 1500; };
       ws.onmessage = (ev) => render(JSON.parse(ev.data));
-      ws.onclose = () => setTimeout(connectWS, 1500);
+      ws.onclose = async (ev) => {
+        if (ev.code === 1008) { showSignInAgain(401); return; }
+        if (!opened) {
+          // The handshake was refused: ask the server why before retrying, and stop on auth errors
+          // so a stale tab does not hammer the login with old credentials.
+          try {
+            const res = await fetch("/api/state", { cache: "no-store" });
+            if ([401, 403, 429].includes(res.status)) { showSignInAgain(res.status); return; }
+          } catch (e) { /* network down: keep retrying */ }
+        }
+        wsDelay = Math.min(30000, wsDelay * (opened ? 1 : 2));
+        setTimeout(connectWS, wsDelay);
+      };
     }
     syncPreview();
     connectWS();

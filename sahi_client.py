@@ -12,6 +12,9 @@ from strategy import Candle, IST
 
 logger = logging.getLogger("sahi_sniper.broker")
 
+# NSE NIFTY index-option freeze limit: 1,755 units (27 lots of 65) as of Dec 2026.
+DEFAULT_NIFTY_FREEZE_QTY = 1755
+
 
 class SahiBrokerAdapter:
     """
@@ -108,7 +111,7 @@ class SahiBrokerAdapter:
             "expiry_date": chosen["expiry_date"],
             "lot_size": int(chosen.get("lot_size") or self.config.default_lot_size),
             "tick_size": float(chosen.get("tick_size") or 0.05),
-            "freeze_quantity": int(chosen.get("freeze_quantity") or 1800),
+            "freeze_quantity": int(chosen.get("freeze_quantity") or DEFAULT_NIFTY_FREEZE_QTY),
         }
 
     def fetch_historical_candles(self, instrument_id: int, days: int = 5, is_paise: bool = True) -> list[Candle]:
@@ -139,9 +142,13 @@ class SahiBrokerAdapter:
                         break
 
         rows = raw.get("candles", raw.get("data", [])) if isinstance(raw, dict) else (raw or [])
+        return self._parse_candle_rows(rows, is_paise)
+
+    @staticmethod
+    def _parse_candle_rows(rows: Any, is_paise: bool = True) -> list[Candle]:
         scale = 100.0 if is_paise else 1.0
         by_ts: dict[int, Candle] = {}
-        for r in rows:
+        for r in rows or []:
             if isinstance(r, (list, tuple)) and len(r) >= 5:
                 ts_ms = int(r[0])
                 o, h, l, c = float(r[1]), float(r[2]), float(r[3]), float(r[4])
@@ -156,7 +163,7 @@ class SahiBrokerAdapter:
             else:
                 continue
 
-            if ts_ms <= 0 or min(o, h, l, c) <= 0:
+            if ts_ms <= 0 or min(o, h, l, c) <= 0 or h < max(o, c) or l > min(o, c):
                 continue
             by_ts[ts_ms] = Candle(
                 timestamp_ms=ts_ms,
@@ -167,6 +174,23 @@ class SahiBrokerAdapter:
                 volume=vol,
             )
         return [by_ts[ts] for ts in sorted(by_ts)]
+
+    def fetch_bar(self, instrument_id: int, bar_start_ms: int, timeframe_min: int = 5) -> Optional[Candle]:
+        """Completed historical bar starting at `bar_start_ms`, used to repair a partial live bar."""
+        if self.api is None or not hasattr(self.api, "get_candles"):
+            return None
+        try:
+            raw = self.api.get_candles(
+                instrument_id, f"{timeframe_min}m", bar_start_ms, bar_start_ms + timeframe_min * 60_000 - 1
+            )
+        except Exception as exc:
+            logger.warning("Backfill of bar %s failed: %s", bar_start_ms, exc)
+            return None
+        rows = raw.get("candles", []) if isinstance(raw, dict) else (raw or [])
+        for c in self._parse_candle_rows(rows):
+            if c.timestamp_ms == bar_start_ms:
+                return c
+        return None
 
     def get_quote_snapshot(self, instrument_id: int) -> dict[str, Optional[float]]:
         """Fetches LTP and optional bid/ask spread% for an instrument."""
@@ -182,6 +206,8 @@ class SahiBrokerAdapter:
             raise RuntimeError(f"Invalid LTP ({raw_ltp}) for instrument {instrument_id}")
 
         spread_pct: Optional[float] = None
+        bid: Optional[float] = None
+        ask: Optional[float] = None
         best_buys = quote.get("best_buys") or []
         best_sells = quote.get("best_sells") or []
         depth = quote.get("depth") or {}
@@ -190,17 +216,27 @@ class SahiBrokerAdapter:
         bid_raw = quote.get("best_bid_price") or (buys[0].get("price") if buys and isinstance(buys[0], dict) else None)
         ask_raw = quote.get("best_ask_price") or (sells[0].get("price") if sells and isinstance(sells[0], dict) else None)
         if bid_raw and ask_raw:
-            bid = float(bid_raw) / 100.0
-            ask = float(ask_raw) / 100.0
-            if bid > 0 and ask >= bid:
+            b = float(bid_raw) / 100.0
+            a = float(ask_raw) / 100.0
+            if b > 0 and a >= b:
+                bid, ask = b, a
                 mid = (bid + ask) / 2.0
                 spread_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else None
 
-        return {"ltp": ltp, "spread_pct": spread_pct}
+        return {"ltp": ltp, "spread_pct": spread_pct, "bid": bid, "ask": ask}
+
+    def get_quote_safe(self, instrument_id: int) -> dict:
+        """Quote snapshot that never raises (empty dict on failure); used for logging/paper fills."""
+        try:
+            return self.get_quote_snapshot(instrument_id)
+        except Exception as exc:
+            logger.warning("Quote for %s unavailable: %s", instrument_id, exc)
+            return {}
 
     def get_ltp(self, instrument_id: int) -> float:
         ltp = self.get_quote_snapshot(instrument_id)["ltp"]
-        assert ltp is not None
+        if ltp is None:
+            raise RuntimeError(f"No LTP for instrument {instrument_id}")
         return ltp
 
     def start_tick_stream(self, instrument_ids: list[int], on_tick: Callable[[int, float, int], None]) -> None:
@@ -276,46 +312,122 @@ class SahiBrokerAdapter:
             logger.warning("get_positions failed: %s", exc)
             return []
 
+    def get_net_qty(self, symbol: str) -> Optional[int]:
+        """
+        Returns today's broker net quantity for `symbol` (0 when flat), or None when the
+        positions endpoint cannot be read. None means "unknown" and must never be treated as flat.
+        """
+        if self.api is None or not hasattr(self.api, "get_positions"):
+            return None
+        try:
+            res = self.api.get_positions()
+        except Exception as exc:
+            logger.warning("get_positions failed during reconciliation: %s", exc)
+            return None
+        rows = res.get("positions", res.get("data", [])) if isinstance(res, dict) else (res or [])
+        net = 0
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            row_symbol = row.get("symbol") or row.get("trading_symbol") or row.get("tradingsymbol")
+            if row_symbol != symbol:
+                continue
+            try:
+                net += int(row.get("net_qty") or 0)
+            except (TypeError, ValueError):
+                return None
+        return net
+
+    def list_open_option_positions(self) -> Optional[list[dict]]:
+        """Broker rows with non-zero net_qty in NFO NIFTY options, or None if unreadable."""
+        if self.api is None or not hasattr(self.api, "get_positions"):
+            return None
+        try:
+            res = self.api.get_positions()
+        except Exception as exc:
+            logger.warning("get_positions failed: %s", exc)
+            return None
+        rows = res.get("positions", res.get("data", [])) if isinstance(res, dict) else (res or [])
+        out: list[dict] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or row.get("trading_symbol") or "")
+            try:
+                nq = int(row.get("net_qty") or 0)
+            except (TypeError, ValueError):
+                nq = 0
+            if nq != 0 and sym.upper().startswith("NIFTY"):
+                out.append(row)
+        return out
+
+    @staticmethod
+    def lot_aligned_slice(freeze_qty: int, lot_size: int) -> int:
+        """Largest slice that is both <= freeze quantity and a whole number of lots."""
+        lot = max(1, int(lot_size))
+        freeze = max(lot, int(freeze_qty))
+        return max(lot, (freeze // lot) * lot)
+
     def place_market_order(
         self,
         *,
         symbol: str,
         side: str,  # "BUY" or "SELL"
         qty: int,
-        freeze_qty: int = 1800,
+        freeze_qty: int = DEFAULT_NIFTY_FREEZE_QTY,
+        lot_size: int = 1,
     ) -> dict:
         """
-        Places live NFO intraday order(s), auto-slicing if qty > freeze_qty,
+        Places live NFO intraday market order(s), slicing at a lot-aligned freeze quantity,
         cancels timed-out non-terminal orders, and verifies terminal fill status.
+
+        Never loses track of an order: if a place_order call raises (e.g. a timeout after the
+        exchange accepted it), slicing stops and the result is returned with `uncertain=True`
+        so the caller reconciles against broker positions instead of assuming "not placed".
+        Raises RuntimeError only when every order is known to have filled nothing.
         """
         from sahiapi import SahiAPI
 
         txn = SahiAPI.TXN_TYPE_BUY if side == "BUY" else SahiAPI.TXN_TYPE_SELL
         remaining = qty
         order_ids: list[str] = []
-        cap = max(1, freeze_qty)
+        cap = self.lot_aligned_slice(freeze_qty, lot_size)
+        uncertain = False
+        errors: list[str] = []
 
         while remaining > 0:
             slice_qty = min(remaining, cap)
-            res = self.api.place_order(
-                exchange_segment=SahiAPI.EXCHANGE_SEGMENT_NFO,
-                symbol=symbol,
-                txn_type=txn,
-                qty=slice_qty,
-                order_type=SahiAPI.ORDER_TYPE_MARKET,
-                product=SahiAPI.PRODUCT_INTRADAY,
-                validity=SahiAPI.VALIDITY_DAY,
-                price=0,
-                market_protection=-1,
-            )
-            order_ids.extend(res.get("order_ids", []))
+            try:
+                res = self.api.place_order(
+                    exchange_segment=SahiAPI.EXCHANGE_SEGMENT_NFO,
+                    symbol=symbol,
+                    txn_type=txn,
+                    qty=slice_qty,
+                    order_type=SahiAPI.ORDER_TYPE_MARKET,
+                    product=SahiAPI.PRODUCT_INTRADAY,
+                    validity=SahiAPI.VALIDITY_DAY,
+                    price=0,
+                    market_protection=-1,
+                )
+            except Exception as exc:
+                # Outcome unknown: the request may have reached the exchange. Stop slicing.
+                uncertain = True
+                errors.append(f"place_order raised for {slice_qty} qty: {exc}")
+                logger.error("place_order %s %s %s raised; outcome unknown: %s", side, slice_qty, symbol, exc)
+                break
+            ids = (res or {}).get("order_ids", []) if isinstance(res, dict) else []
+            if not ids:
+                uncertain = True
+                errors.append(f"place_order returned no order id for {slice_qty} qty")
+                break
+            order_ids.extend(ids)
             remaining -= slice_qty
 
         # Verify fills per Sahi docs ("Accepted is not placed: check status")
         terminal_statuses = ("Completed", "Rejected", "Cancelled")
         filled_qty = 0
         weighted_px_sum = 0.0
-        rejections: list[str] = []
+        rejections: list[str] = list(errors)
         for oid in order_ids:
             detail = self._wait_for_terminal_status(oid)
             status = detail.get("status", "")
@@ -332,17 +444,49 @@ class SahiBrokerAdapter:
             if status in ("Rejected", "Cancelled"):
                 rejections.append(f"{oid}: {status} ({detail.get('rejection_reason') or 'no reason'})")
             elif status not in terminal_statuses:
+                uncertain = True
                 rejections.append(f"{oid}: stuck in {status or 'unknown'}")
 
-        if filled_qty == 0:
+        if filled_qty == 0 and not uncertain:
             raise RuntimeError(f"Order {side} {symbol} did not fill: {'; '.join(rejections) or 'unknown status'}")
 
         return {
             "order_ids": order_ids,
             "filled_qty": filled_qty,
-            "avg_price": round(weighted_px_sum / filled_qty, 2),
+            "avg_price": round(weighted_px_sum / filled_qty, 2) if filled_qty else 0.0,
             "rejections": rejections,
             "partial_fill": filled_qty < qty,
+            "uncertain": uncertain,
+        }
+
+    def cancel_and_confirm(self, order_id: Optional[str], timeout_sec: float = 4.0) -> dict:
+        """
+        Cancels an order and returns its confirmed terminal detail.
+        Result keys: confirmed (bool), status, filled_qty, avg_price (rupees).
+        `confirmed=False` means the order may still be live: callers must NOT place an
+        offsetting order for the same quantity, or they risk a double fill.
+        """
+        if not order_id or self.api is None:
+            return {"confirmed": True, "status": "None", "filled_qty": 0, "avg_price": 0.0}
+        try:
+            detail = self.api.get_order_detail(order_id) or {}
+        except Exception as exc:
+            logger.warning("get_order_detail(%s) failed before cancel: %s", order_id, exc)
+            detail = {}
+        status = detail.get("status", "")
+        if status not in ("Completed", "Rejected", "Cancelled"):
+            try:
+                self.api.cancel_order(order_id)
+            except Exception as exc:
+                logger.warning("Cancel order %s raised: %s", order_id, exc)
+            detail = self._wait_for_terminal_status(order_id, timeout_sec=timeout_sec) or detail
+            status = detail.get("status", "")
+        confirmed = status in ("Completed", "Rejected", "Cancelled")
+        return {
+            "confirmed": confirmed,
+            "status": status or "unknown",
+            "filled_qty": int(detail.get("filled_qty") or 0),
+            "avg_price": float(detail.get("avg_price") or 0) / 100.0,
         }
 
     def _wait_for_terminal_status(self, order_id: str, timeout_sec: float = 4.0) -> dict:
@@ -366,6 +510,7 @@ class SahiBrokerAdapter:
         entry_price_rs: float,
         sl_pct: float,
         tick_size: float = 0.05,
+        confirm_timeout_sec: float = 2.0,
     ) -> Optional[str]:
         """Places a broker-side SL-LMT safety net order in LIVE mode."""
         from sahiapi import SahiAPI
@@ -374,27 +519,38 @@ class SahiBrokerAdapter:
             return None
         raw_trigger = max(tick_size * 2, entry_price_rs * (1.0 - sl_pct / 100.0))
         trigger_rs = round(round(raw_trigger / tick_size) * tick_size, 2)
-        limit_rs = max(tick_size, round(round((trigger_rs * 0.98) / tick_size) * tick_size, 2))
+        # SL-MKT (with exchange market protection) instead of SL-LMT: a limit 2% under the
+        # trigger can be jumped by a gap and leave the position unprotected.
         res = self.api.place_order(
             exchange_segment=SahiAPI.EXCHANGE_SEGMENT_NFO,
             symbol=symbol,
             txn_type=SahiAPI.TXN_TYPE_SELL,
             qty=qty,
-            order_type=SahiAPI.ORDER_TYPE_SL_LIMIT,
+            order_type=SahiAPI.ORDER_TYPE_SL_MARKET,
             product=SahiAPI.PRODUCT_INTRADAY,
             validity=SahiAPI.VALIDITY_DAY,
+            price=0,
             trigger_price=int(round(trigger_rs * 100)),
-            price=int(round(limit_rs * 100)),
+            market_protection=-1,
         )
         ids = res.get("order_ids", [])
         sl_id = ids[0] if ids else None
-        if sl_id:
+        if not sl_id:
+            raise RuntimeError("Catastrophe SL order returned no order id")
+        # Poll briefly: a rejection can arrive after the first status read.
+        deadline = time.time() + confirm_timeout_sec
+        while True:
             detail = self.get_order_detail_safe(sl_id) or {}
             status = detail.get("status", "")
             if status in ("Rejected", "Cancelled"):
                 raise RuntimeError(
                     f"Catastrophe SL order {sl_id} {status}: {detail.get('rejection_reason') or 'unknown'}"
                 )
+            if status and status not in ("", "Accepted", "Pending", "Validation Pending"):
+                break
+            if time.time() >= deadline:
+                break
+            time.sleep(0.4)
         return sl_id
 
     def cancel_order_safe(self, order_id: Optional[str]) -> None:

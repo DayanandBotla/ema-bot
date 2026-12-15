@@ -18,6 +18,9 @@ class Candle:
     low: float
     close: float
     volume: float = 0.0
+    # True when the bar is known to be missing ticks (bot started or reconnected mid-bar):
+    # its close is right, but open/high/low may not be.
+    partial: bool = False
 
     @property
     def range_pts(self) -> float:
@@ -70,6 +73,7 @@ class SignalDecision:
     candle: Candle
     checks: list[QualityCheck] = field(default_factory=list)
     reason: str = ""
+    features: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -108,10 +112,27 @@ class ActivePosition:
     peak_pnl_rs: float = 0.0
     locked_profit_rs: Optional[float] = None
     tsl_active: bool = False
+    # Partial-exit bookkeeping: lots already sold stay part of the same trade.
+    original_qty: int = 0
+    partial_pnl_rs: float = 0.0
+    partial_exit_value_rs: float = 0.0
+    # Free-form audit record: signal features, quotes and fills (written to the trade journal)
+    context: dict = field(default_factory=dict)
+    # Estimated round-trip charges, so live P&L and the daily loss check are net of costs
+    est_cost_rs: float = 0.0
+    # R-multiple target on spot (always computed; only exits when enable_r_target) and excursions
+    target_spot_level: Optional[float] = None
+    target_touched: bool = False
+    mfe_spot_pts: float = 0.0
+    mae_spot_pts: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.original_qty:
+            self.original_qty = self.qty
 
     @property
     def unrealized_pnl_rs(self) -> float:
-        return (self.current_option_price - self.entry_option_price) * self.qty
+        return self.partial_pnl_rs + (self.current_option_price - self.entry_option_price) * self.qty - self.est_cost_rs
 
     def to_dict(self) -> dict:
         return {
@@ -149,9 +170,11 @@ class ClosedTrade:
     pnl_rs: float
     exit_reason: str
     quality_score: int
+    date_ist: str = ""
 
     def to_dict(self) -> dict:
         return {
+            "date_ist": self.date_ist,
             "trade_id": self.trade_id,
             "option_type": self.option_type,
             "symbol": self.symbol,
@@ -184,7 +207,18 @@ def compute_ema_series(closes: list[float], period: int) -> list[Optional[float]
     return result
 
 
-def compute_atr_series(candles: list[Candle], period: int = 14) -> list[Optional[float]]:
+def _ist_day(ts_ms: int) -> int:
+    return (ts_ms + 19_800_000) // 86_400_000
+
+
+def _true_range(c: Candle, p: Candle, session_aware: bool) -> float:
+    """True range; with session_aware the overnight gap is excluded on a session's first bar."""
+    if session_aware and _ist_day(c.timestamp_ms) != _ist_day(p.timestamp_ms):
+        return c.range_pts
+    return max(c.range_pts, abs(c.high - p.close), abs(c.low - p.close))
+
+
+def compute_atr_series(candles: list[Candle], period: int = 14, session_aware: bool = False) -> list[Optional[float]]:
     """Wilder's ATR(period) aligned 1:1 with `candles`."""
     n = len(candles)
     result: list[Optional[float]] = [None] * n
@@ -192,8 +226,7 @@ def compute_atr_series(candles: list[Candle], period: int = 14) -> list[Optional
         return result
     trs = [candles[0].range_pts]
     for i in range(1, n):
-        c, p = candles[i], candles[i - 1]
-        trs.append(max(c.range_pts, abs(c.high - p.close), abs(c.low - p.close)))
+        trs.append(_true_range(candles[i], candles[i - 1], session_aware))
     sm_tr = sum(trs[1 : period + 1])
     result[period] = sm_tr / period
     for i in range(period + 1, n):
@@ -202,7 +235,7 @@ def compute_atr_series(candles: list[Candle], period: int = 14) -> list[Optional
     return result
 
 
-def compute_adx_series(candles: list[Candle], period: int = 14) -> list[Optional[float]]:
+def compute_adx_series(candles: list[Candle], period: int = 14, session_aware: bool = False) -> list[Optional[float]]:
     """Wilder's ADX(period) aligned 1:1 with `candles`."""
     n = len(candles)
     result: list[Optional[float]] = [None] * n
@@ -213,7 +246,11 @@ def compute_adx_series(candles: list[Candle], period: int = 14) -> list[Optional
     minus_dm = [0.0]
     for i in range(1, n):
         c, p = candles[i], candles[i - 1]
-        trs.append(max(c.range_pts, abs(c.high - p.close), abs(c.low - p.close)))
+        trs.append(_true_range(c, p, session_aware))
+        if session_aware and _ist_day(c.timestamp_ms) != _ist_day(p.timestamp_ms):
+            plus_dm.append(0.0)
+            minus_dm.append(0.0)
+            continue
         up = c.high - p.high
         dn = p.low - c.low
         plus_dm.append(up if (up > dn and up > 0) else 0.0)
@@ -240,19 +277,37 @@ def compute_adx_series(candles: list[Candle], period: int = 14) -> list[Optional
 
 
 class CandleAggregator:
-    """Aggregates live spot ticks into exact N-minute OHLC candles aligned to exchange clock."""
+    """
+    Aggregates live spot ticks into exact N-minute OHLC candles aligned to exchange clock.
 
-    def __init__(self, timeframe_min: int = 5):
+    - A bar whose first tick arrives more than `partial_grace_ms` after the bar start is
+      marked partial (its open/high/low miss earlier ticks).
+    - The wall-clock flush waits `close_grace_ms` past the boundary so late exchange-
+      timestamped ticks of the closing bar are not cut off.
+    """
+
+    def __init__(self, timeframe_min: int = 5, partial_grace_ms: int = 10_000, close_grace_ms: int = 2_000):
         self.timeframe_ms = timeframe_min * 60 * 1000
+        self.partial_grace_ms = partial_grace_ms
+        self.close_grace_ms = close_grace_ms
         self.current: Optional[Candle] = None
 
     def _bucket_start(self, ts_ms: int) -> int:
         return (ts_ms // self.timeframe_ms) * self.timeframe_ms
 
+    def _new_candle(self, bucket: int, price: float, ts_ms: int, volume: float) -> Candle:
+        partial = (ts_ms - bucket) > self.partial_grace_ms
+        return Candle(bucket, price, price, price, price, volume, partial=partial)
+
+    def mark_gap(self) -> None:
+        """Called on feed reconnect: the bar in progress may be missing ticks."""
+        if self.current is not None:
+            self.current.partial = True
+
     def on_tick(self, price: float, ts_ms: int, volume: float = 0.0) -> Optional[Candle]:
         bucket = self._bucket_start(ts_ms)
         if self.current is None:
-            self.current = Candle(bucket, price, price, price, price, volume)
+            self.current = self._new_candle(bucket, price, ts_ms, volume)
             return None
         if bucket == self.current.timestamp_ms:
             self.current.high = max(self.current.high, price)
@@ -262,15 +317,15 @@ class CandleAggregator:
             return None
         if bucket > self.current.timestamp_ms:
             closed = self.current
-            self.current = Candle(bucket, price, price, price, price, volume)
+            self.current = self._new_candle(bucket, price, ts_ms, volume)
             return closed
         return None
 
     def flush_if_elapsed(self, now_ms: int) -> Optional[Candle]:
-        """Emits the active bar once wall-clock time enters the next timeframe bucket."""
+        """Emits the active bar once wall-clock time is `close_grace_ms` into the next bucket."""
         if self.current is None:
             return None
-        if self._bucket_start(now_ms) > self.current.timestamp_ms:
+        if self._bucket_start(now_ms - self.close_grace_ms) > self.current.timestamp_ms:
             closed = self.current
             self.current = None
             return closed
@@ -297,6 +352,8 @@ class EMASniperStrategy:
         self.realized_pnl_rs: float = 0.0
         self.trade_counter: int = 0
         self.day_losses: int = 0
+        self.day_trades: int = 0
+        self.last_loss_direction: Optional[str] = None
         self.last_loss_ts_ms: Optional[int] = None
         self.halted_reason: Optional[str] = None
         self.last_decision: Optional[SignalDecision] = None
@@ -304,6 +361,8 @@ class EMASniperStrategy:
     def reset_daily_state(self) -> None:
         self.realized_pnl_rs = 0.0
         self.day_losses = 0
+        self.day_trades = 0
+        self.last_loss_direction = None
         self.last_loss_ts_ms = None
         self.halted_reason = None
 
@@ -358,11 +417,27 @@ class EMASniperStrategy:
     def compute_atm_strike(self, spot: float) -> int:
         return int(round(spot / 50.0) * 50)
 
-    def compute_lots(self, option_ltp: float, lot_size: int) -> int:
+    def planned_sl_pts(self, option_type: str, signal_candle: Candle) -> float:
+        """Spot distance from the signal close to the signal-candle SL level."""
+        if option_type == "CE":
+            return max(0.0, signal_candle.close - (signal_candle.low - self.config.sl_buffer_pts))
+        return max(0.0, (signal_candle.high + self.config.sl_buffer_pts) - signal_candle.close)
+
+    def compute_lots(self, option_ltp: float, lot_size: int, sl_pts: Optional[float] = None) -> int:
+        """
+        Lots to trade. Returns 0 when the sizing rule cannot afford even one lot
+        (callers must skip the trade rather than force a minimum of 1).
+        """
+        lot_size = max(1, int(lot_size))
         if self.config.sizing_mode == "FIXED_LOTS":
             return max(1, int(self.config.lots))
+        if self.config.sizing_mode == "RISK_BASED":
+            if sl_pts is None or sl_pts <= 0:
+                return 0
+            risk_per_lot = sl_pts * self.config.assumed_option_delta * lot_size
+            return int(self.config.risk_per_trade_rs // risk_per_lot) if risk_per_lot > 0 else 0
         cost_per_lot = max(option_ltp * lot_size, 1.0)
-        return max(1, int(self.config.capital_rs // cost_per_lot))
+        return int(self.config.capital_rs // cost_per_lot)
 
     def _count_recent_crosses(self, lookback: int) -> int:
         """Counts 22/44 crossovers in the prior `lookback` bars (excluding current bar)."""
@@ -398,18 +473,26 @@ class EMASniperStrategy:
 
         c22, c44 = self.ema22_series[-1], self.ema44_series[-1]
         p22, p44 = self.ema22_series[-2], self.ema44_series[-2]
-        assert c22 is not None and c44 is not None and p22 is not None and p44 is not None
+        if c22 is None or c44 is None or p22 is None or p44 is None:
+            return SignalDecision(
+                action="WAIT", direction=None, quality_score=0, ema22=c22, ema44=c44, candle=candle,
+                reason="EMA values unavailable (gap in candle history); no signal.",
+            )
 
         prev_diff = p22 - p44
         curr_diff = c22 - c44
         tol = self.config.touch_tolerance_pts
 
-        bullish_cross = (prev_diff <= tol) and (curr_diff > 0) and (curr_diff > prev_diff) and (
-            prev_diff <= 0 or (abs(prev_diff) <= tol and curr_diff > tol)
-        )
-        bearish_cross = (prev_diff >= -tol) and (curr_diff < 0) and (curr_diff < prev_diff) and (
-            prev_diff >= 0 or (abs(prev_diff) <= tol and curr_diff < -tol)
-        )
+        if self.config.require_true_cross:
+            bullish_cross = prev_diff <= 0 < curr_diff
+            bearish_cross = prev_diff >= 0 > curr_diff
+        else:
+            bullish_cross = (prev_diff <= tol) and (curr_diff > 0) and (curr_diff > prev_diff) and (
+                prev_diff <= 0 or (abs(prev_diff) <= tol and curr_diff > tol)
+            )
+            bearish_cross = (prev_diff >= -tol) and (curr_diff < 0) and (curr_diff < prev_diff) and (
+                prev_diff >= 0 or (abs(prev_diff) <= tol and curr_diff < -tol)
+            )
 
         if not bullish_cross and not bearish_cross:
             return SignalDecision(
@@ -483,57 +566,70 @@ class EMASniperStrategy:
 
         # 6. Slow EMA 44 trend slope gate (mandatory when require_ema44_slope=True)
         ema44_ok = True
+        s44: Optional[float] = None
         lb = max(1, int(self.config.ema44_slope_lookback))
-        if self.config.require_ema44_slope:
-            if len(self.ema44_series) > lb and self.ema44_series[-1 - lb] is not None:
-                prev44 = self.ema44_series[-1 - lb]
-                assert prev44 is not None
-                s44 = c44 - prev44
-                ema44_ok = (s44 > 0) if direction == "CE" else (s44 < 0)
-                checks.append(
-                    QualityCheck(
-                        "EMA 44 Trend Slope",
-                        ema44_ok,
-                        f"EMA44 Δ{lb}b {s44:+.2f} pts",
-                        0,
-                    )
-                )
+        if len(self.ema44_series) > lb and self.ema44_series[-1 - lb] is not None:
+            prev44 = self.ema44_series[-1 - lb]
+            s44 = c44 - prev44  # type: ignore[operator]
+        s44_ok = s44 is None or ((s44 > 0) if direction == "CE" else (s44 < 0))
+        if self.config.require_ema44_slope and s44 is not None:
+            ema44_ok = s44_ok
+            checks.append(QualityCheck("EMA 44 Trend Slope", ema44_ok, f"EMA44 Δ{lb}b {s44:+.2f} pts", 0))
 
         # 7. Anti-FOMO Candle/ATR expansion gate (optional, default True)
+        atr_window = self.candles[-max(120, self.config.atr_period * 4) :]
+        atr_val = compute_atr_series(atr_window, self.config.atr_period, self.config.session_aware_atr)[-1]
+        range_atr = (rng / atr_val) if atr_val else None
         atr_ok = True
-        if self.config.enable_max_candle_atr_filter:
-            window = self.candles[-max(120, self.config.atr_period * 4) :]
-            atr_val = compute_atr_series(window, self.config.atr_period)[-1]
-            if atr_val is not None and atr_val > 0:
-                ratio = rng / atr_val
-                atr_ok = ratio <= self.config.max_candle_atr_mult
-                checks.append(
-                    QualityCheck(
-                        "Anti-FOMO Range/ATR",
-                        atr_ok,
-                        f"{ratio:.2f}x ATR (max {self.config.max_candle_atr_mult:.2f}x)",
-                        0,
-                    )
+        if self.config.enable_max_candle_atr_filter and range_atr is not None:
+            atr_ok = range_atr <= self.config.max_candle_atr_mult
+            checks.append(
+                QualityCheck(
+                    "Anti-FOMO Range/ATR",
+                    atr_ok,
+                    f"{range_atr:.2f}x ATR (max {self.config.max_candle_atr_mult:.2f}x)",
+                    0,
                 )
+            )
 
         # 8. Chop / Trend Regime ADX gate (optional, default True)
+        adx_window = self.candles[-max(150, self.config.adx_period * 6) :]
+        adx_val = compute_adx_series(adx_window, self.config.adx_period, self.config.session_aware_atr)[-1]
         adx_ok = True
-        if self.config.enable_adx_filter:
-            window = self.candles[-max(150, self.config.adx_period * 6) :]
-            adx_val = compute_adx_series(window, self.config.adx_period)[-1]
-            if adx_val is not None:
-                adx_ok = adx_val >= self.config.min_adx
-                checks.append(
-                    QualityCheck(
-                        "Trend Regime ADX",
-                        adx_ok,
-                        f"ADX {adx_val:.1f} (min {self.config.min_adx:.1f})",
-                        0,
-                    )
-                )
+        if self.config.enable_adx_filter and adx_val is not None:
+            adx_ok = adx_val >= self.config.min_adx
+            checks.append(
+                QualityCheck("Trend Regime ADX", adx_ok, f"ADX {adx_val:.1f} (min {self.config.min_adx:.1f})", 0)
+            )
+
+        # 9. Phase 2 filters. Every filter is evaluated and recorded on every crossover
+        #    (shadow mode); only filters whose flag is on can block the entry.
+        shadow = self._shadow_filters(candle, direction, c44, atr_val, range_atr, adx_val, s44_ok)
+        shadow_block = False
+        for name, info in shadow.items():
+            if info["enforced"]:
+                checks.append(QualityCheck(info["label"], not info["would_block"], info["detail"], 0))
+                shadow_block = shadow_block or info["would_block"]
 
         score = sum(c.weight for c in checks if c.passed)
-        passed = dir_ok and ema44_ok and atr_ok and adx_ok and score >= self.config.min_quality_score
+        passed = (
+            dir_ok and ema44_ok and atr_ok and adx_ok and not shadow_block
+            and score >= self.config.min_quality_score
+        )
+        features = {
+            "direction": direction,
+            "bar_close_ist": self._bar_close_dt(candle).strftime("%Y-%m-%d %H:%M"),
+            "range_pts": round(rng, 2),
+            "body_ratio": round(candle.body_ratio, 3),
+            "ema22_slope": round(slope, 3),
+            "ema44_slope": round(s44, 3) if s44 is not None else None,
+            "atr": round(atr_val, 2) if atr_val else None,
+            "range_atr": round(range_atr, 3) if range_atr is not None else None,
+            "adx": round(adx_val, 2) if adx_val is not None else None,
+            "recent_crosses": recent_crosses,
+            "quality_score": score,
+            "shadow_filters": shadow,
+        }
 
         if passed:
             action: Literal["BUY_CE", "BUY_PE", "WAIT", "REJECTED"] = "BUY_CE" if direction == "CE" else "BUY_PE"
@@ -552,7 +648,101 @@ class EMASniperStrategy:
             candle=candle,
             checks=checks,
             reason=reason,
+            features=features,
         )
+
+    def _bar_close_dt(self, candle: Candle) -> datetime:
+        return datetime.fromtimestamp((candle.timestamp_ms + self.config.timeframe_min * 60_000) / 1000, tz=IST)
+
+    def _session_gap_pct(self, candle: Candle) -> Optional[float]:
+        """Today's opening gap vs the previous session's last close, in % (None without history)."""
+        day = _ist_day(candle.timestamp_ms)
+        first_today: Optional[Candle] = None
+        prev_close: Optional[float] = None
+        for c in reversed(self.candles):
+            if _ist_day(c.timestamp_ms) == day:
+                first_today = c
+            else:
+                prev_close = c.close
+                break
+        if first_today is None or prev_close is None or prev_close <= 0:
+            return None
+        return (first_today.open - prev_close) / prev_close * 100.0
+
+    def _shadow_filters(
+        self,
+        candle: Candle,
+        direction: str,
+        ema44: float,
+        atr_val: Optional[float],
+        range_atr: Optional[float],
+        adx_val: Optional[float],
+        ema44_slope_ok: bool,
+    ) -> dict:
+        """
+        Evaluates every optional filter for this crossover. Returns
+        {name: {label, enforced, would_block, detail}}. None of the Phase 2 filters
+        (extension, prior run, gap, late entry, expiry day, same-direction block) has
+        been validated on data; they default to off and are logged for A/B analysis.
+        """
+        cfg = self.config
+        close_dt = self._bar_close_dt(candle)
+        hhmm = close_dt.strftime("%H:%M")
+        sign = 1.0 if direction == "CE" else -1.0
+        out: dict = {}
+
+        def add(name: str, label: str, enforced: bool, would_block: bool, detail: str) -> None:
+            out[name] = {"label": label, "enforced": bool(enforced), "would_block": bool(would_block), "detail": detail}
+
+        # Existing filters, recorded even when disabled
+        add("atr_spike", "Anti-FOMO Range/ATR", False,
+            range_atr is not None and range_atr > cfg.max_candle_atr_mult,
+            f"range {range_atr:.2f}x ATR" if range_atr is not None else "ATR unavailable")
+        add("adx", "Trend Regime ADX", False, adx_val is not None and adx_val < cfg.min_adx,
+            f"ADX {adx_val:.1f}" if adx_val is not None else "ADX unavailable")
+        add("ema44_slope", "EMA 44 Trend Slope", False, not ema44_slope_ok, "EMA44 slope vs direction")
+        add("midday_skip", "Midday window", False,
+            cfg.midday_skip_start_ist <= hhmm <= cfg.midday_skip_end_ist, f"bar closes {hhmm}")
+
+        # F1. Extension: price already far from the slow EMA when the cross confirms
+        ext = abs(candle.close - ema44) / atr_val if atr_val else None
+        add("extension", "Extension from EMA44 (ATR)", cfg.enable_extension_filter,
+            ext is not None and ext > cfg.max_extension_atr,
+            f"|close-EMA44| = {ext:.2f} ATR (max {cfg.max_extension_atr:.2f})" if ext is not None else "ATR unavailable")
+
+        # F2. Prior run: the move in the trade direction over the last N bars, before this cross
+        n = max(1, int(cfg.prior_run_bars))
+        run = None
+        if atr_val and len(self.candles) > n:
+            run = sign * (candle.close - self.candles[-1 - n].close) / atr_val
+        add("prior_run", f"Prior {n}-bar run (ATR)", cfg.enable_prior_run_filter,
+            run is not None and run > cfg.max_prior_run_atr,
+            f"run {run:+.2f} ATR (max {cfg.max_prior_run_atr:.2f})" if run is not None else "unavailable")
+
+        # F6. Opening gap: crosses early on a gap day are mostly the gap dragging the EMAs
+        gap = self._session_gap_pct(candle)
+        add("gap_open", "Gap-day early skip", cfg.enable_gap_filter,
+            gap is not None and abs(gap) >= cfg.max_gap_pct and hhmm <= cfg.gap_skip_until_ist,
+            f"gap {gap:+.2f}% (limit {cfg.max_gap_pct:.2f}%) until {cfg.gap_skip_until_ist}" if gap is not None else "no prior session")
+
+        # F5. Late entry: too little time left for a let-it-run exit before square-off
+        add("late_entry", "Late entry cutoff", cfg.enable_late_entry_cutoff,
+            hhmm > cfg.late_entry_cutoff_ist, f"bar closes {hhmm} (cutoff {cfg.late_entry_cutoff_ist})")
+
+        # F4. Expiry day: 0DTE ATM premium decays fastest
+        from expiry import is_expiry_day  # local import keeps strategy importable standalone
+
+        exp_day = is_expiry_day(close_dt.date(), cfg.holiday_set())
+        add("expiry_day", "Expiry-day cutoff", cfg.enable_expiry_day_cutoff,
+            exp_day and hhmm >= cfg.expiry_day_cutoff_ist,
+            f"expiry day={exp_day}, bar closes {hhmm} (cutoff {cfg.expiry_day_cutoff_ist})")
+
+        # Anti-FOMO: no re-entry in the direction of the last loss until an opposite cross
+        blocked_dir = self.last_loss_direction
+        add("same_dir_after_loss", "Same-direction block after loss", cfg.enable_same_dir_block_after_loss,
+            blocked_dir is not None and blocked_dir == direction,
+            f"last loss direction {blocked_dir or '-'}")
+        return out
 
     def on_candle_close(self, candle: Candle) -> dict:
         """
@@ -593,6 +783,12 @@ class EMASniperStrategy:
         # 2. Evaluate fresh signal (also catches opposite crossover reversal)
         decision = self.evaluate_signal(candle)
         self.last_decision = decision
+        if (
+            self.last_loss_direction is not None
+            and decision.direction is not None
+            and decision.direction != self.last_loss_direction
+        ):
+            self.last_loss_direction = None  # an opposite cross clears the same-direction block
 
         if self.position is not None and exit_reason is None:
             if (self.position.option_type == "CE" and decision.direction == "PE") or (
@@ -601,6 +797,24 @@ class EMASniperStrategy:
                 exit_reason = f"Opposite 22/44 Crossover Reversal ({decision.direction})"
 
         return {"exit_reason": exit_reason, "entry_decision": decision}
+
+    def on_spot_price(self, spot: float) -> Optional[str]:
+        """
+        Tracks max favourable/adverse spot excursion (for SL/target analysis) and checks the
+        optional R-multiple target. Returns an exit reason only when enable_r_target is on.
+        """
+        pos = self.position
+        if pos is None:
+            return None
+        sign = 1.0 if pos.option_type == "CE" else -1.0
+        move = sign * (spot - pos.entry_spot)
+        pos.mfe_spot_pts = max(pos.mfe_spot_pts, move)
+        pos.mae_spot_pts = min(pos.mae_spot_pts, move)
+        if pos.target_spot_level is not None and sign * (spot - pos.target_spot_level) >= 0:
+            pos.target_touched = True
+            if self.config.enable_r_target:
+                return f"R-Target Hit ({self.config.target_r_mult:g}R, spot {spot:.1f} vs target {pos.target_spot_level:.1f})"
+        return None
 
     def on_option_tick(self, option_price: float) -> Optional[str]:
         """
@@ -650,7 +864,7 @@ class EMASniperStrategy:
         if self.total_daily_pnl_rs <= -abs(self.config.max_daily_loss_rs):
             self.halted_reason = f"Max daily loss ₹{self.config.max_daily_loss_rs:,.0f} reached."
             return False, self.halted_reason
-        if self.config.max_trades_per_day > 0 and len(self.closed_trades) >= self.config.max_trades_per_day:
+        if self.config.max_trades_per_day > 0 and self.day_trades >= self.config.max_trades_per_day:
             return False, f"Max trades/day ({self.config.max_trades_per_day}) reached."
         if self.config.max_losses_per_day > 0 and self.day_losses >= self.config.max_losses_per_day:
             return False, f"Max losses/day ({self.config.max_losses_per_day}) reached."
@@ -691,12 +905,20 @@ class EMASniperStrategy:
         broker_order_id: Optional[str] = None,
     ) -> ActivePosition:
         self.trade_counter += 1
+        self.day_trades += 1
         sl_level = (
             signal_candle.low - self.config.sl_buffer_pts
             if option_type == "CE"
             else signal_candle.high + self.config.sl_buffer_pts
         )
+        risk_pts = abs(signal_candle.close - sl_level)
+        target = (
+            signal_candle.close + self.config.target_r_mult * risk_pts
+            if option_type == "CE"
+            else signal_candle.close - self.config.target_r_mult * risk_pts
+        )
         pos = ActivePosition(
+            target_spot_level=target,
             trade_id=self.trade_counter,
             option_type=option_type,
             symbol=symbol,
@@ -717,6 +939,16 @@ class EMASniperStrategy:
         self.position = pos
         return pos
 
+    def reduce_position(self, qty: int, exit_price: float) -> None:
+        """Books a partial exit of `qty` units at `exit_price`; the position stays open for the rest."""
+        if self.position is None or qty <= 0:
+            return
+        pos = self.position
+        qty = min(int(qty), pos.qty)
+        pos.partial_pnl_rs += (exit_price - pos.entry_option_price) * qty
+        pos.partial_exit_value_rs += exit_price * qty
+        pos.qty -= qty
+
     def close_position(
         self,
         exit_price: float,
@@ -724,12 +956,18 @@ class EMASniperStrategy:
         now_ist: datetime,
         extra_cost_rs: float = 0.0,
     ) -> Optional[ClosedTrade]:
+        """Closes the remaining quantity at `exit_price` (if any) and books the whole trade."""
         if self.position is None:
             return None
         pos = self.position
-        pnl = (exit_price - pos.entry_option_price) * pos.qty - extra_cost_rs
+        if pos.qty > 0:
+            self.reduce_position(pos.qty, exit_price)
+        closed_qty = max(1, pos.original_qty)
+        avg_exit = pos.partial_exit_value_rs / closed_qty
+        pnl = pos.partial_pnl_rs - extra_cost_rs
         self.realized_pnl_rs += pnl
         if pnl <= 0:
+            self.last_loss_direction = pos.option_type
             self.day_losses += 1
             if self.candles:
                 self.last_loss_ts_ms = self.candles[-1].timestamp_ms
@@ -740,15 +978,16 @@ class EMASniperStrategy:
             option_type=pos.option_type,
             symbol=pos.symbol,
             strike=pos.strike,
-            qty=pos.qty,
+            qty=pos.original_qty,
             lots=pos.lots,
             entry_time_ist=pos.entry_time_ist,
             exit_time_ist=now_ist.strftime("%H:%M:%S"),
             entry_price=pos.entry_option_price,
-            exit_price=exit_price,
+            exit_price=round(avg_exit, 2),
             pnl_rs=pnl,
             exit_reason=exit_reason,
             quality_score=pos.quality_score,
+            date_ist=now_ist.strftime("%Y-%m-%d"),
         )
         self.closed_trades.append(trade)
         self.position = None

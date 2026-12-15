@@ -48,7 +48,9 @@ class TestExecutionAndState(unittest.TestCase):
             rt.config = BotConfig(mode="LIVE", feed_source="SAHI", sahi_key_id="pk", sahi_secret="sk")
             rt.strategy = EMASniperStrategy(rt.config)
             broker = MagicMock()
-            broker.get_order_detail_safe.return_value = {"status": "Completed", "avg_price": 11200}
+            broker.cancel_and_confirm.return_value = {
+                "confirmed": True, "status": "Completed", "filled_qty": 65, "avg_price": 112.0,
+            }
             rt.broker = broker
 
             now = datetime(2026, 12, 11, 11, 0, tzinfo=IST)
@@ -189,7 +191,8 @@ class TestExecutionAndState(unittest.TestCase):
         t0 = 1765425000000
         agg.on_tick(25800.0, t0 + 1000)
         self.assertIsNone(agg.flush_if_elapsed(t0 + 299_000))
-        flushed = agg.flush_if_elapsed(t0 + 300_000)
+        self.assertIsNone(agg.flush_if_elapsed(t0 + 301_000))  # 2 s close grace for late ticks
+        flushed = agg.flush_if_elapsed(t0 + 302_000)
         self.assertIsNotNone(flushed)
 
         # Config validation rejects inverted ranges and invalid HH:MM
@@ -252,7 +255,7 @@ class TestExecutionAndState(unittest.TestCase):
         try:
             runtime.config = BotConfig(mode="PAPER", feed_source="SIMULATOR")
             with patch.dict(os.environ, {"AUTO_START_PAPER": "true"}):
-                with TestClient(app) as client:
+                with TestClient(app, client=("127.0.0.1", 50000)) as client:
                     res = client.get("/api/state")
                     self.assertEqual(res.status_code, 200)
                     data = res.json()

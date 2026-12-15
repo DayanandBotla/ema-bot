@@ -1,6 +1,14 @@
 """No-chase cap and follow-up entries after a crossover (confirmation window, pullback, breakout)."""
+import io
+import json
+import os
+import sys
+import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
 
 from config import BotConfig
 from strategy import EMASniperStrategy
@@ -142,7 +150,7 @@ class TestEntryWindow(unittest.TestCase):
         d = dr.weak_ce_cross()
         dr.s.open_position(option_type="CE", symbol="X", instrument_id=1, strike=26000, qty=65, lots=1,
                            entry_option_price=100.0, signal_candle=d.candle, quality_score=80,
-                           now_ist=base_tests.datetime.now(base_tests.IST))
+                           now_ist=datetime(2025, 12, 11, 15, 0, tzinfo=base_tests.IST))
         self.assertIsNone(dr.s.entry_window)
         self.assertNotIn("followup", dr.up(20, 2).features)
 
@@ -283,3 +291,128 @@ class TestLateRallyAfterWeakCross(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- runtime wiring and analysis
+
+def weak_cross_then_rally_bars(days: int = 2) -> list:
+    """Bearish base, weak CE cross, stall, rally; repeated on consecutive days (bars as Candles)."""
+    out = []
+    price = 26000.0
+    for day in range(days):
+        start = day * 288
+        idx = start
+        for _ in range(30):  # falling
+            out.append(make_candle(idx, price, price + 2, price - 3.5, price - 1.5)); price -= 1.5; idx += 1
+        for _ in range(15):  # weak up bars that eventually cross
+            out.append(make_candle(idx, price, price + 16, price - 10, price + 6)); price += 6; idx += 1
+        for _ in range(8):  # stall
+            out.append(make_candle(idx, price, price + 8, price - 7, price + 1)); price += 1; idx += 1
+        for _ in range(10):  # rally
+            out.append(make_candle(idx, price, price + 21, price - 3, price + 18)); price += 18; idx += 1
+        for _ in range(12):  # fall back: reversal exit
+            out.append(make_candle(idx, price, price + 3, price - 24, price - 20)); price -= 20; idx += 1
+    return out
+
+
+class TestRuntimeWiring(unittest.TestCase):
+    def _runtime(self, tmp, cfg):
+        from app import BotRuntime
+        rt = BotRuntime(state_path=Path(tmp) / "s.json")
+        rt.config = cfg
+        rt.strategy = EMASniperStrategy(cfg)
+        return rt
+
+    def test_window_bar_journaled_and_follow_up_entry_uses_rule_stop(self):
+        from strategy import IST
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as jdir:
+            with patch.dict(os.environ, {"EMA_BOT_JOURNAL_DIR": jdir}):
+                cfg = replace(STRICT, mode="PAPER", feed_source="SIMULATOR", enable_pullback_entry=True)
+                rt = self._runtime(tmp, cfg)
+                rt.strategy.load_history(base_tests.TestEMASniperStrategy()._build_bearish_base())
+                last, i = rt.strategy.candles[-1].close, 55
+                now = datetime(2025, 12, 11, 11, 0, tzinfo=IST)
+                while rt.strategy.entry_window is None:  # weak up bars until the cross arms a window
+                    rt._process_closed_candle(make_candle(i, last, last + 16, last - 10, last + 6), now)
+                    last += 6; i += 1
+                rt._process_closed_candle(make_candle(i, last, last + 8, last - 7, last + 1), now)
+                i += 1; last += 1
+                e22 = rt.strategy.latest_ema22
+                rt._process_closed_candle(make_candle(i, e22 + 2, e22 + 11, e22 - 6, e22 + 10), now)
+                recs = [json.loads(x) for x in (Path(jdir) / "decisions.jsonl").read_text().splitlines()]
+                outcomes = [r["outcome"] for r in recs]
+                self.assertIn("REJECTED", outcomes)
+                self.assertIn("WINDOW", outcomes)
+                self.assertTrue(outcomes[-1].startswith("TAKEN"), outcomes[-1])
+                self.assertEqual(recs[-1]["entry_rule"], "pullback")
+                pos = rt.strategy.position
+                self.assertAlmostEqual(pos.sl_spot_level, recs[-1]["sl_level"], places=2)
+                self.assertEqual(pos.context["entry_rule"], "pullback")
+                # SIMULATOR feed: no bars journal
+                self.assertFalse((Path(jdir) / "bars.jsonl").exists())
+
+    def test_sahi_bars_are_journaled(self):
+        from strategy import IST
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as jdir:
+            with patch.dict(os.environ, {"EMA_BOT_JOURNAL_DIR": jdir}):
+                cfg = replace(STRICT, feed_source="SAHI", sahi_key_id="k", sahi_secret="s")
+                rt = self._runtime(tmp, cfg)
+                rt._journal_bars([make_candle(0, 1, 2, 0.5, 1.5)], "history")
+                rt._process_closed_candle(make_candle(1, 1.5, 2, 1, 1.8), datetime(2025, 12, 11, 9, 30, tzinfo=IST))
+                rows = [json.loads(x) for x in (Path(jdir) / "bars.jsonl").read_text().splitlines()]
+                self.assertEqual([r["source"] for r in rows], ["history", "live"])
+                self.assertEqual(rows[1]["close"], 1.8)
+
+
+class TestAnalyzerFollowups(unittest.TestCase):
+    def test_reports_opportunities_and_replay_on_recorded_bars(self):
+        import analyze_journal as aj
+        from backtest import run_backtest
+        bars = weak_cross_then_rally_bars(2)
+        with tempfile.TemporaryDirectory() as d:
+            bp, dp, tp = Path(d) / "bars.jsonl", Path(d) / "decisions.jsonl", Path(d) / "trades.jsonl"
+            with open(bp, "w") as f:
+                for c in bars:
+                    f.write(json.dumps({"ts_ms": c.timestamp_ms, "source": "live", "feed": "SAHI", "open": c.open,
+                                        "high": c.high, "low": c.low, "close": c.close}) + "\n")
+                f.write(json.dumps({"ts_ms": bars[0].timestamp_ms, "source": "history", "feed": "SAHI",
+                                    "open": 1, "high": 1, "low": 1, "close": 1}) + "\n")  # live wins
+                f.write(json.dumps({"ts_ms": 1, "source": "live", "feed": "SIMULATOR",
+                                    "open": 1, "high": 1, "low": 1, "close": 1}) + "\n")  # filtered out
+            loaded = aj.load_bars(bp, "SAHI")
+            self.assertEqual(len(loaded), len(bars))
+            self.assertEqual(loaded[0].close, bars[0].close)
+
+            decisions = []
+            run_backtest(bars, STRICT, on_decision=decisions.append)
+            for r in decisions:
+                r["feed"] = "SAHI"
+            dp.write_text("".join(json.dumps(r, default=str) + "\n" for r in decisions))
+            self.assertTrue(any(r["outcome"] == "WINDOW" for r in decisions))
+            windows = aj.followup_windows(decisions)
+            self.assertGreaterEqual(len(windows), 2)
+
+            tp.write_text(json.dumps({"date_ist": "2025-12-11", "pnl_rs": 5.0, "feed": "SIMULATOR"}) + "\n")
+            out = io.StringIO()
+            argv = ["x", "--trades", str(tp), "--decisions", str(dp), "--bars", str(bp),
+                    "--set", "min_quality_score=100", "--set", "enable_adx_filter=false",
+                    "--set", "enable_max_candle_atr_filter=false", "--set", "min_candle_range_pts=10",
+                    "--set", "max_candle_range_pts=80"]
+            with patch.object(sys, "argv", argv), patch("sys.stdout", out):
+                aj.main()
+            text = out.getvalue()
+            self.assertIn("Trades: 0", text)  # the SIMULATOR trade is excluded by default
+            self.assertIn("Follow-up windows with logged bars", text)
+            for label in ("cross only", "+confirm", "+pullback", "+breakout", "+all three", "+no-chase"):
+                self.assertIn(label, text)
+            self.assertIn("(pts)", text)
+
+    def test_replay_trades_carry_spot_points_and_rule(self):
+        from backtest import run_backtest
+        bars = weak_cross_then_rally_bars(3)
+        res = run_backtest(bars, replace(STRICT, enable_confirm_window_entry=True, followup_window_bars=12))
+        rules_seen = {t["entry_rule"] for t in res["trades_detail"]}
+        self.assertIn("confirm", rules_seen)
+        for t in res["trades_detail"]:
+            sign = 1 if t["option_type"] == "CE" else -1
+            self.assertAlmostEqual(t["spot_pts"], round(sign * (t["exit_spot"] - t["entry_spot"]), 2), places=1)

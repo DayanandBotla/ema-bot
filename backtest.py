@@ -260,7 +260,8 @@ def run_backtest(
         return pricer.price(option_type=pos.option_type, strike=pos.strike, expiry=trade_meta["expiry"],
                             entry_spot=pos.entry_spot, entry_ts_ms=trade_meta["entry_ts"], spot=spot, ts_ms=ts_ms)
 
-    def finalize(raw_px: float, reason: str, ts_ms: int, locked_tsl: bool = False) -> None:
+    def finalize(raw_px: float, reason: str, ts_ms: int, locked_tsl: bool = False,
+                 exit_spot: Optional[float] = None) -> None:
         nonlocal total_charges, total_slippage, realized
         pos = strat.position
         if pos is None:
@@ -273,6 +274,8 @@ def run_backtest(
         held = (ts_ms - trade_meta["entry_ts"]) / 60_000.0
         meta = dict(trade_meta)
         mfe, mae, touched = pos.mfe_spot_pts, pos.mae_spot_pts, pos.target_touched
+        sign = 1.0 if pos.option_type == "CE" else -1.0
+        entry_spot, sl_spot = pos.entry_spot, pos.sl_spot_level
         t = strat.close_position(fill, reason, dt, extra_cost_rs=charges)
         if t is None:
             return
@@ -285,6 +288,9 @@ def run_backtest(
             "charges_rs": charges, "pnl_rs": round(t.pnl_rs, 2), "exit_reason": t.exit_reason,
             "held_min": round(held, 1), "dte": meta["dte"], "mfe_spot_pts": round(mfe, 2),
             "mae_spot_pts": round(mae, 2), "target_touched": touched, "signal_features": meta.get("features", {}),
+            "entry_rule": meta.get("entry_rule", "cross"), "entry_spot": round(entry_spot, 2),
+            "sl_spot": round(sl_spot, 2), "exit_spot": round(exit_spot, 2) if exit_spot is not None else None,
+            "spot_pts": round(sign * (exit_spot - entry_spot), 2) if exit_spot is not None else None,
         })
 
     for candle in candles:
@@ -297,7 +303,7 @@ def run_backtest(
             if strat.position is not None:  # data gap: close at the last known bar
                 last = strat.candles[-1]
                 finalize(opt_px(last.close, last.timestamp_ms + bar_ms), "Session End Close (data gap)",
-                         last.timestamp_ms + bar_ms)
+                         last.timestamp_ms + bar_ms, exit_spot=last.close)
             current_day = day
             strat.reset_daily_state()
 
@@ -310,13 +316,13 @@ def run_backtest(
             for spot in (adverse, favourable):
                 target_reason = strat.on_spot_price(spot)
                 if target_reason and spot == favourable and pos.target_spot_level is not None:
-                    finalize(opt_px(pos.target_spot_level, close_ts), target_reason, close_ts)
+                    finalize(opt_px(pos.target_spot_level, close_ts), target_reason, close_ts, exit_spot=pos.target_spot_level)
                     done = True
                     break
                 tick_exit = strat.on_option_tick(opt_px(spot, close_ts))
                 if tick_exit:
                     finalize(opt_px(spot, close_ts), tick_exit, close_ts,
-                             locked_tsl="Profit-Jump TSL Triggered" in tick_exit)
+                             locked_tsl="Profit-Jump TSL Triggered" in tick_exit, exit_spot=spot)
                     done = True
                     break
             if not done and strat.position is not None:
@@ -325,14 +331,14 @@ def run_backtest(
         outcome = strat.on_candle_close(candle)
         exit_reason, decision = outcome["exit_reason"], outcome["entry_decision"]
         if exit_reason and strat.position is not None:
-            finalize(opt_px(candle.close, close_ts), exit_reason, close_ts)
+            finalize(opt_px(candle.close, close_ts), exit_reason, close_ts, exit_spot=candle.close)
 
         # Square-off at the close of the bar ending at/after 15:15 (live squares off at the 15:15 tick)
         if strat.position is not None and close_dt.strftime("%H:%M") >= config.square_off_ist:
-            finalize(opt_px(candle.close, close_ts), f"Auto Square-Off ({config.square_off_ist} IST)", close_ts)
+            finalize(opt_px(candle.close, close_ts), f"Auto Square-Off ({config.square_off_ist} IST)", close_ts, exit_spot=candle.close)
 
-        if decision.direction is not None:
-            outcome_label: Optional[str] = None
+        if decision.direction is not None or decision.entry_rule == "window":
+            outcome_label: Optional[str] = "WINDOW" if decision.entry_rule == "window" else None
             if decision.action == "REJECTED":
                 rejected_signals += 1
                 outcome_label = "REJECTED"
@@ -347,13 +353,13 @@ def run_backtest(
                     else:
                         atm = strat.compute_atm_strike(candle.close)
                         expiry = select_expiry(close_dt, config)
-                        trade_meta = {"entry_ts": close_ts, "expiry": expiry,
+                        trade_meta = {"entry_ts": close_ts, "expiry": expiry, "entry_rule": decision.entry_rule,
                                       "dte": (expiry - close_dt.date()).days, "features": decision.features}
                         model_px = pricer.price(option_type=decision.direction, strike=atm, expiry=expiry,
                                                 entry_spot=candle.close, entry_ts_ms=close_ts,
                                                 spot=candle.close, ts_ms=close_ts)
                         entry_px = model_px + slippage_pts
-                        lots = strat.compute_lots(entry_px, lot_size, strat.planned_sl_pts(decision.direction, candle))
+                        lots = strat.compute_lots(entry_px, lot_size, strat.planned_sl_pts(decision.direction, candle, decision.sl_level))
                         if lots < 1:
                             skipped["Sizing gives 0 lots"] += 1
                             outcome_label = "SKIPPED: sizing gives 0 lots"
@@ -363,6 +369,7 @@ def run_backtest(
                                 instrument_id=atm, strike=atm, qty=lots * lot_size, lots=lots,
                                 entry_option_price=entry_px, signal_candle=candle,
                                 quality_score=decision.quality_score, now_ist=close_dt,
+                                sl_level=decision.sl_level,
                             )
                             outcome_label = f"TAKEN: trade {strat.trade_counter}"
             if on_decision is not None:
@@ -378,7 +385,7 @@ def run_backtest(
 
     if strat.position is not None and candles:
         last = candles[-1]
-        finalize(opt_px(last.close, last.timestamp_ms + bar_ms), "End of Dataset Close", last.timestamp_ms + bar_ms)
+        finalize(opt_px(last.close, last.timestamp_ms + bar_ms), "End of Dataset Close", last.timestamp_ms + bar_ms, exit_spot=last.close)
 
     summary = summarize(trades, "all")
     net = summary["net_pnl_rs"]
@@ -434,6 +441,8 @@ def main() -> None:
     p.add_argument("--trades-out", help="Write per-trade CSV here.")
     p.add_argument("--trades-jsonl-out", help="Write per-trade JSONL with signal features (for analyze_journal.py).")
     p.add_argument("--decisions-out", help="Write per-crossover JSONL here (shadow filter analysis).")
+    p.add_argument("--bars-out", help="Write the loaded 5-min bars as JSONL (bars.jsonl format) for "
+                                      "analyze_journal.py --bars, e.g. to compare follow-up rules on a year of data.")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="Override any BotConfig field, e.g. --set enable_extension_filter=true")
     args = p.parse_args()
@@ -468,6 +477,12 @@ def main() -> None:
         if not args.csv:
             raise SystemExit("Provide --csv path/to/nifty_5m.csv or use --source sahi")
         candles = load_candles_from_csv(args.csv)
+    if args.bars_out:
+        feed = "SAHI" if args.source == "sahi" else "CSV"
+        with open(args.bars_out, "w", encoding="utf-8") as f:
+            for c in candles:
+                f.write(json.dumps({"ts_ms": c.timestamp_ms, "source": "history", "feed": feed, "open": c.open,
+                                    "high": c.high, "low": c.low, "close": c.close, "volume": c.volume}) + "\n")
 
     pricer = OptionPricer(cfg, mode=args.pricing, iv=args.iv,
                           vix=load_vix_series(args.vix_csv) if args.vix_csv else None,

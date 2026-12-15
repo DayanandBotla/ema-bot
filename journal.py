@@ -4,8 +4,11 @@ Durable, append-only journals for later analysis (never rotated or deleted by th
 - trades.jsonl     one line per closed trade: P&L, exit reason, quotes vs fills, charges,
                    and the signal features captured at entry
 - trades.csv       the same trades flattened to the most useful columns
-- decisions.jsonl  one line per evaluated 22/44 crossover: every check and shadow filter
-                   value, and whether the signal was TAKEN, REJECTED or SKIPPED (with why)
+- decisions.jsonl  one line per evaluated 22/44 crossover and per bar of an armed follow-up
+                   window: every check, shadow filter and follow-up rule value, and whether
+                   the signal was TAKEN, REJECTED, SKIPPED (with why) or a WINDOW bar
+- bars.jsonl       every closed 5-min NIFTY bar the bot used on the SAHI feed (warm-up history
+                   and live), so analyze_journal.py can replay rule variants offline
 """
 from __future__ import annotations
 
@@ -42,6 +45,17 @@ class Journal:
 
     def record_decision(self, record: dict) -> None:
         self._append_jsonl("decisions.jsonl", record)
+
+    def record_bars(self, records: list[dict]) -> None:
+        if not records:
+            return
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            text = "".join(json.dumps(r, default=str, ensure_ascii=False) + "\n" for r in records)
+            with self._lock, open(self.directory / "bars.jsonl", "a", encoding="utf-8") as f:
+                f.write(text)
+        except Exception as exc:
+            logger.error("Journal write to bars.jsonl failed: %s", exc)
 
     def record_trade(self, record: dict) -> None:
         self._append_jsonl("trades.jsonl", record)

@@ -29,7 +29,7 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
 - Serve it publicly only behind HTTPS (e.g. nginx or Caddy with a certificate); Basic auth over plain HTTP exposes the password.
 
 ## Journals and filter analysis
-Every closed trade is appended to `logs/trades.jsonl` and `logs/trades.csv` (date, LTP/bid/ask vs actual fill at entry and exit, charges, MFE/MAE, whether the R-target was touched, signal features). Every evaluated crossover is appended to `logs/decisions.jsonl` with all checks and the outcome (TAKEN / REJECTED / SKIPPED and why). The files are never rotated or deleted by the bot.
+Every closed trade is appended to `logs/trades.jsonl` and `logs/trades.csv` (date, LTP/bid/ask vs actual fill at entry and exit, charges, MFE/MAE, whether the R-target was touched, signal features). Every evaluated crossover, and every bar of a follow-up window, is appended to `logs/decisions.jsonl` with all checks and the outcome (TAKEN / REJECTED / SKIPPED and why / WINDOW). Analysis uses only `feed=SAHI` records unless `--feed ALL` is given. The files are never rotated or deleted by the bot.
 
 All optional filters run in **shadow mode**: each one is evaluated and logged on every crossover whether its flag is on or off, so one PAPER run on the Sahi feed compares them all on the same signals:
 
@@ -37,7 +37,28 @@ All optional filters run in **shadow mode**: each one is evaluated and logged on
 python3 analyze_journal.py --mode PAPER          # kept vs would-have-blocked, per filter, after costs
 ```
 
-Optional filters (all **off** by default and **not validated on data**): `enable_extension_filter`, `enable_prior_run_filter`, `enable_gap_filter`, `enable_late_entry_cutoff`, `enable_expiry_day_cutoff`, `enable_same_dir_block_after_loss`, `session_aware_atr`, plus `enable_r_target` (fixed target at `target_r_mult` x the signal-candle SL distance) and `sizing_mode="RISK_BASED"`. Under ~100 trades per group, treat any difference as noise.
+Optional filters (all **off** by default and **not validated on data**): `enable_extension_filter`, `enable_prior_run_filter`, `enable_gap_filter`, `enable_late_entry_cutoff`, `enable_expiry_day_cutoff`, `enable_same_dir_block_after_loss`, `enable_no_chase_cap`, the follow-up entry rules below, `session_aware_atr`, plus `enable_r_target` (fixed target at `target_r_mult` x the signal-candle SL distance) and `sizing_mode="RISK_BASED"`. Under ~100 trades per group, treat any difference as noise.
+
+## Follow-up entries after a crossover (all off, shadow mode)
+The cross bar is often a weak candle (thin body, low ADX) even when the trend that follows is real. Every 22/44 cross therefore arms a **window** of `followup_window_bars` (6) closed 5-min bars. The window ends on an opposite cross (which arms a new window the other way), when EMA22/44 uncross, at a new session, when a position opens, or after N bars. On each window bar three rules are evaluated and written to `decisions.jsonl` (outcome `WINDOW`, or `TAKEN`/`SKIPPED` if an enabled rule fired):
+
+| Flag | Rule | Stop |
+|---|---|---|
+| `enable_confirm_window_entry` | first bar that passes every cross-bar gate (score, body, ADX, ATR spike, EMA44 slope, enforced filters) while the EMA spread widens | trigger bar low/high -/+ `sl_buffer_pts` |
+| `enable_pullback_entry` | low (CE) / high (PE) reaches EMA22, then a bar closes back beyond EMA22 in the trend direction with body >= `min_body_ratio` and a sane range; a close beyond EMA44 voids it | pullback extreme -/+ `sl_buffer_pts` |
+| `enable_breakout_entry` | a trend-direction bar closes beyond the cross bar's high (CE) / low (PE) | trigger bar low/high -/+ `sl_buffer_pts` |
+
+If several enabled rules fire on one bar: pullback, then confirm, then breakout. Pullback and breakout skip the score/ADX/slope gates by design but are still blocked by any enforced Phase 2 filter and by the anti-FOMO range/ATR gate. `enable_no_chase_cap` (`max_chase_atr` = 1.0) blocks any entry, cross or follow-up, whose close is more than 1 ATR beyond EMA22. All entries still go through the 09:20-14:45 window, cooldown and loss caps. The window is held in memory only, so a restart mid-window drops it.
+
+On the SAHI feed the bot also writes every bar it uses to `logs/bars.jsonl`, and `analyze_journal.py` replays those bars with each rule switched on:
+
+```bash
+python3 analyze_journal.py --set min_adx=18 --set min_quality_score=100   # use the live dashboard values
+python3 backtest.py --source sahi --days 365 --bars-out year.jsonl         # or a year of Sahi history
+python3 analyze_journal.py --bars year.jsonl --trades none --decisions none --split 2026-07-01
+```
+
+The replay scores trades in NIFTY spot points, which ignore theta, IV, spreads and charges: a later entry that wins a few points more can still lose on the option. None of these rules has been validated.
 
 ## Backtest
 ```bash

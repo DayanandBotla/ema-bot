@@ -79,6 +79,24 @@ class BotConfig:
     enable_expiry_day_cutoff: bool = False     # F4: no entries on weekly expiry day after expiry_day_cutoff_ist
     expiry_day_cutoff_ist: str = "11:00"
     enable_same_dir_block_after_loss: bool = False  # Anti-FOMO: after a loss, same direction blocked until an opposite cross
+    # No-chase cap: skip any entry (crossover or follow-up) whose close is more than max_chase_atr x ATR
+    # beyond EMA 22. Differs from F1 (extension), which measures from EMA 44 at 1.25 ATR.
+    enable_no_chase_cap: bool = False
+    max_chase_atr: float = 1.0
+
+    # ---- Follow-up entries after a crossover. When the cross bar does not give an entry, a window of
+    # followup_window_bars closed bars stays armed while EMA22/44 stay crossed in that direction.
+    # Every rule is evaluated and logged to decisions.jsonl on every bar of the window (shadow mode);
+    # only rules switched on can enter. All OFF by default and NOT validated on data.
+    followup_window_bars: int = 6
+    enable_confirm_window_entry: bool = False  # first later bar that passes every cross-bar gate, spread widening
+    # Pullback: price dips back to EMA 22 (low <= EMA22 for CE), then a bar closes back beyond EMA 22 in the
+    # trend direction with body >= min_body_ratio and a sane range. A close beyond EMA 44 voids it.
+    # Stop: beyond the pullback extreme -/+ sl_buffer_pts.
+    enable_pullback_entry: bool = False
+    # Breakout: a later bar in the trend direction closes beyond the cross bar's high (CE) / low (PE).
+    # Stop: the trigger candle low/high -/+ sl_buffer_pts.
+    enable_breakout_entry: bool = False
 
     # Optional fixed target in R multiples of the signal-candle SL distance (off = "let it run")
     enable_r_target: bool = False
@@ -163,6 +181,10 @@ class BotConfig:
             errors.append("Cost rates and paper slippage cannot be negative.")
         if min(self.max_extension_atr, self.max_prior_run_atr, self.max_gap_pct) <= 0 or self.prior_run_bars < 1:
             errors.append("Phase 2 filter thresholds must be positive (prior_run_bars >= 1).")
+        if not (1 <= self.followup_window_bars <= 24):
+            errors.append("Follow-up window must be 1-24 bars.")
+        if self.max_chase_atr <= 0:
+            errors.append("Max chase (ATR multiple) must be greater than 0.")
         if self.target_r_mult <= 0:
             errors.append("Target R multiple must be greater than 0.")
         if self.max_spread_pct < 0:

@@ -94,6 +94,9 @@ class BotConfig:
     # trend direction with body >= min_body_ratio and a sane range. A close beyond EMA 44 voids it.
     # Stop: beyond the pullback extreme -/+ sl_buffer_pts.
     enable_pullback_entry: bool = False
+    # Breakout: a later bar in the trend direction closes beyond the cross bar's high (CE) / low (PE).
+    # Stop: the trigger candle low/high -/+ sl_buffer_pts.
+    enable_breakout_entry: bool = False
 
     # Optional fixed target in R multiples of the signal-candle SL distance (off = "let it run")
     enable_r_target: bool = False

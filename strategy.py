@@ -98,7 +98,7 @@ class SignalDecision:
 
 
 # Follow-up rules in priority order: when several enabled rules trigger on the same bar, the first wins.
-FOLLOWUP_RULES = ("pullback", "confirm")
+FOLLOWUP_RULES = ("pullback", "confirm", "breakout")
 
 
 @dataclass
@@ -968,6 +968,14 @@ class EMASniperStrategy:
             ("void (closed beyond EMA44)" if w.pullback_void else
              f"touched EMA22, extreme {pb_ext:.1f}" if w.pullback_touched else "no pullback to EMA22 yet")
             + f"; body {candle.body_ratio * 100:.0f}%, close {'beyond' if q['dir_ok'] else 'not beyond'} EMA22")
+
+        # Breakout of the cross candle: a close beyond its high (CE) / low (PE) on a trend-direction bar.
+        level = w.cross_high if w.direction == "CE" else w.cross_low
+        trend_bar = candle.is_bullish if w.direction == "CE" else candle.is_bearish
+        bo_trig = sign * (candle.close - level) > 0 and trend_bar
+        add("breakout", cfg.enable_breakout_entry, bo_trig, common_block if bo_trig else [],
+            self._default_sl(w.direction, candle),
+            f"close {candle.close:.1f} vs cross {'high' if w.direction == 'CE' else 'low'} {level:.1f}")
 
         expired = w.bars_elapsed >= n_max
         status = "expired" if expired else "armed"

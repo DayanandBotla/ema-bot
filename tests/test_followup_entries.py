@@ -35,10 +35,6 @@ class TestNoChaseCap(unittest.TestCase):
         self.assertTrue(any("chase" in e for e in replace(BotConfig(), max_chase_atr=0).validate()))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # ---------------------------------------------------------------- follow-up window helpers
 
 STRICT = replace(BASE, min_quality_score=100)
@@ -90,7 +86,7 @@ class TestEntryWindow(unittest.TestCase):
         self.assertEqual(d.features["followup"]["bar"], 1)
         d2 = dr.up(20, 2)
         self.assertFalse(rules(d2)["confirm"]["first"])  # first trigger is recorded once per window
-        self.assertEqual(d2.features["followup"]["window"]["first_trigger_bar"], {"confirm": 1})
+        self.assertEqual(d2.features["followup"]["window"]["first_trigger_bar"]["confirm"], 1)
 
     def test_window_expires_after_n_bars(self):
         dr = Driver(replace(STRICT, followup_window_bars=3))
@@ -215,3 +211,75 @@ class TestPullbackEntry(unittest.TestCase):
         self.assertTrue(rules(d)["confirm"]["would_enter"])
         self.assertEqual(d.action, "BUY_CE")
         self.assertEqual(d.entry_rule, "pullback")
+
+
+class TestBreakoutEntry(unittest.TestCase):
+    def test_close_beyond_cross_high_enters_with_trigger_bar_stop(self):
+        cfg = replace(STRICT, enable_breakout_entry=True)
+        dr = Driver(cfg)
+        cross = dr.weak_ce_cross()
+        o = cross.candle.high - 6
+        d = dr.bar(o, cross.candle.high + 1, o - 4, cross.candle.high - 0.5)  # closes just under the high
+        self.assertFalse(rules(d)["breakout"]["triggered"])
+        self.assertEqual(d.action, "WAIT")
+        o = dr.last
+        d = dr.bar(o, cross.candle.high + 4, o - 3, cross.candle.high + 2)
+        self.assertEqual(d.action, "BUY_CE")
+        self.assertEqual(d.entry_rule, "breakout")
+        self.assertAlmostEqual(d.sl_level, round(o - 3 - cfg.sl_buffer_pts, 2))
+
+    def test_bearish_bar_closing_above_high_does_not_trigger(self):
+        dr = Driver(replace(STRICT, enable_breakout_entry=True))
+        cross = dr.weak_ce_cross()
+        h = cross.candle.high
+        d = dr.bar(h + 8, h + 9, h + 1, h + 3)  # gap-up bar that closes red
+        self.assertFalse(rules(d)["breakout"]["triggered"])
+
+    def test_pe_mirror(self):
+        dr = Driver(replace(STRICT, enable_breakout_entry=True))
+        dr.weak_ce_cross()
+        cross = None
+        for _ in range(40):
+            o = dr.last
+            d = dr.bar(o, o + 10, o - 16, o - 6)
+            if d.direction == "PE":
+                cross = d
+                break
+        self.assertIsNotNone(cross)
+        self.assertEqual(cross.action, "REJECTED")
+        lo = cross.candle.low
+        o = dr.last
+        d = dr.bar(o, o + 3, lo - 4, lo - 2)
+        self.assertEqual(d.action, "BUY_PE")
+        self.assertEqual(d.entry_rule, "breakout")
+        self.assertAlmostEqual(d.sl_level, round(o + 3 + STRICT.sl_buffer_pts, 2))
+
+
+class TestLateRallyAfterWeakCross(unittest.TestCase):
+    """
+    Shape of 15 Dec 2026: a weak CE cross (thin body, rejected), a stall of small bars, then a
+    strong rally about an hour later. Synthetic bars, not the real data: it only checks that each
+    rule's first trigger lands where it should and that the cross bar alone gives nothing.
+    """
+
+    def test_rules_fire_in_shadow_on_the_rally(self):
+        dr = Driver(replace(STRICT, followup_window_bars=12))
+        dr.weak_ce_cross()
+        firsts = {}
+        for k in range(1, 13):
+            if k <= 8:
+                d = dr.up(1, 7)  # stall: tiny bodies, no rule except possibly breakout on drift
+            else:
+                d = dr.up(18, 3)  # rally
+            for name, r in rules(d).items():
+                if r["first"]:
+                    firsts[name] = k
+            self.assertEqual(d.action, "WAIT")  # everything off -> shadow only
+        self.assertIn("confirm", firsts)
+        self.assertGreaterEqual(firsts["confirm"], 9)
+        self.assertGreaterEqual(firsts.get("breakout", 0), 9)
+        self.assertNotIn("pullback", firsts)  # price never came back to EMA22 with a decent body
+
+
+if __name__ == "__main__":
+    unittest.main()

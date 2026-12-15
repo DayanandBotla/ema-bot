@@ -506,6 +506,35 @@ class EMASniperStrategy:
             )
 
         direction: Literal["CE", "PE"] = "CE" if bullish_cross else "PE"
+        q = self._score_bar(candle, direction, c22, c44, p22)
+        checks, score, passed, features = q["checks"], q["score"], q["passed"], q["features"]
+
+        if passed:
+            action: Literal["BUY_CE", "BUY_PE", "WAIT", "REJECTED"] = "BUY_CE" if direction == "CE" else "BUY_PE"
+            reason = f"Quality {direction} crossover confirmed (score {score}/100)."
+        else:
+            action = "REJECTED"
+            failed = ", ".join(c.name for c in checks if not c.passed)
+            reason = f"{direction} cross filtered out (score {score}/100; failed: {failed})."
+
+        return SignalDecision(
+            action=action,
+            direction=direction,
+            quality_score=score,
+            ema22=c22,
+            ema44=c44,
+            candle=candle,
+            checks=checks,
+            reason=reason,
+            features=features,
+        )
+
+    def _score_bar(self, candle: Candle, direction: str, c22: float, c44: float, p22: float) -> dict:
+        """
+        Runs every quality check and filter for `candle` as an entry bar in `direction`, using the EMA
+        values of this bar (c22, c44) and EMA22 of the previous bar (p22). Shared by crossover bars and
+        follow-up entries. Returns checks, score, passed, features and the individual gate results.
+        """
         checks: list[QualityCheck] = []
 
         # 1. Candle direction & close on right side of EMA 22 (30 pts, mandatory)
@@ -631,25 +660,11 @@ class EMASniperStrategy:
             "shadow_filters": shadow,
         }
 
-        if passed:
-            action: Literal["BUY_CE", "BUY_PE", "WAIT", "REJECTED"] = "BUY_CE" if direction == "CE" else "BUY_PE"
-            reason = f"Quality {direction} crossover confirmed (score {score}/100)."
-        else:
-            action = "REJECTED"
-            failed = ", ".join(c.name for c in checks if not c.passed)
-            reason = f"{direction} cross filtered out (score {score}/100; failed: {failed})."
-
-        return SignalDecision(
-            action=action,
-            direction=direction,
-            quality_score=score,
-            ema22=c22,
-            ema44=c44,
-            candle=candle,
-            checks=checks,
-            reason=reason,
-            features=features,
-        )
+        return {
+            "checks": checks, "score": score, "passed": passed, "features": features,
+            "dir_ok": dir_ok, "body_ok": body_ok, "rng_ok": rng_ok, "atr_ok": atr_ok, "adx_ok": adx_ok,
+            "ema44_ok": ema44_ok, "shadow_block": shadow_block, "atr_val": atr_val,
+        }
 
     def _bar_close_dt(self, candle: Candle) -> datetime:
         return datetime.fromtimestamp((candle.timestamp_ms + self.config.timeframe_min * 60_000) / 1000, tz=IST)

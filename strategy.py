@@ -74,11 +74,18 @@ class SignalDecision:
     checks: list[QualityCheck] = field(default_factory=list)
     reason: str = ""
     features: dict = field(default_factory=dict)
+    # "cross" for the crossover bar itself, "window" for a follow-up bar that gave no entry,
+    # else the follow-up rule that produced the entry ("confirm", "pullback", "breakout").
+    entry_rule: str = "cross"
+    # Spot SL level for the entry; None = the default (entry candle low/high -/+ sl_buffer_pts)
+    sl_level: Optional[float] = None
 
     def to_dict(self) -> dict:
         return {
             "action": self.action,
             "direction": self.direction,
+            "entry_rule": self.entry_rule,
+            "sl_level": round(self.sl_level, 2) if self.sl_level is not None else None,
             "quality_score": self.quality_score,
             "ema22": round(self.ema22, 2) if self.ema22 is not None else None,
             "ema44": round(self.ema44, 2) if self.ema44 is not None else None,
@@ -87,6 +94,38 @@ class SignalDecision:
                 {"name": c.name, "passed": c.passed, "detail": c.detail, "weight": c.weight}
                 for c in self.checks
             ],
+        }
+
+
+# Follow-up rules in priority order: when several enabled rules trigger on the same bar, the first wins.
+FOLLOWUP_RULES = ("confirm",)
+
+
+@dataclass
+class EntryWindow:
+    """A crossover that did not give an entry, watched for up to followup_window_bars later closed bars."""
+    direction: str
+    cross_ts_ms: int
+    cross_high: float
+    cross_low: float
+    cross_close: float
+    cross_action: str
+    cross_bar_close_ist: str  # YYYY-MM-DD HH:MM of the cross bar's close
+    last_spread: float  # EMA22 - EMA44 on the latest evaluated bar
+    bars_elapsed: int = 0
+    first_trigger_bar: dict = field(default_factory=dict)  # rule -> window bar of its first trigger
+
+    def to_dict(self) -> dict:
+        return {
+            "direction": self.direction,
+            "cross_bar_close_ist": self.cross_bar_close_ist,
+            "cross_ts_ms": self.cross_ts_ms,
+            "cross_high": round(self.cross_high, 2),
+            "cross_low": round(self.cross_low, 2),
+            "cross_close": round(self.cross_close, 2),
+            "cross_action": self.cross_action,
+            "bars_elapsed": self.bars_elapsed,
+            "first_trigger_bar": dict(self.first_trigger_bar),
         }
 
 
@@ -357,8 +396,10 @@ class EMASniperStrategy:
         self.last_loss_ts_ms: Optional[int] = None
         self.halted_reason: Optional[str] = None
         self.last_decision: Optional[SignalDecision] = None
+        self.entry_window: Optional[EntryWindow] = None
 
     def reset_daily_state(self) -> None:
+        self.entry_window = None
         self.realized_pnl_rs = 0.0
         self.day_losses = 0
         self.day_trades = 0
@@ -417,8 +458,10 @@ class EMASniperStrategy:
     def compute_atm_strike(self, spot: float) -> int:
         return int(round(spot / 50.0) * 50)
 
-    def planned_sl_pts(self, option_type: str, signal_candle: Candle) -> float:
-        """Spot distance from the signal close to the signal-candle SL level."""
+    def planned_sl_pts(self, option_type: str, signal_candle: Candle, sl_level: Optional[float] = None) -> float:
+        """Spot distance from the signal close to the SL level (default: signal candle low/high -/+ buffer)."""
+        if sl_level is not None:
+            return max(0.0, abs(signal_candle.close - sl_level))
         if option_type == "CE":
             return max(0.0, signal_candle.close - (signal_candle.low - self.config.sl_buffer_pts))
         return max(0.0, (signal_candle.high + self.config.sl_buffer_pts) - signal_candle.close)
@@ -805,21 +848,132 @@ class EMASniperStrategy:
 
         # 2. Evaluate fresh signal (also catches opposite crossover reversal)
         decision = self.evaluate_signal(candle)
+        is_cross = decision.direction is not None
+        if is_cross:
+            self._arm_window(candle, decision)
+        elif self.entry_window is not None:
+            decision = self._evaluate_followup(candle, decision)
         self.last_decision = decision
         if (
-            self.last_loss_direction is not None
-            and decision.direction is not None
+            is_cross
+            and self.last_loss_direction is not None
             and decision.direction != self.last_loss_direction
         ):
             self.last_loss_direction = None  # an opposite cross clears the same-direction block
 
-        if self.position is not None and exit_reason is None:
+        if self.position is not None and exit_reason is None and is_cross:
             if (self.position.option_type == "CE" and decision.direction == "PE") or (
                 self.position.option_type == "PE" and decision.direction == "CE"
             ):
                 exit_reason = f"Opposite 22/44 Crossover Reversal ({decision.direction})"
 
         return {"exit_reason": exit_reason, "entry_decision": decision}
+
+    # ------------------------------------------------------------ follow-up entries
+
+    def _arm_window(self, candle: Candle, decision: SignalDecision) -> None:
+        """Every crossover (re)arms the window; opening a position clears it."""
+        assert decision.direction is not None and decision.ema22 is not None and decision.ema44 is not None
+        self.entry_window = EntryWindow(
+            direction=decision.direction,
+            cross_ts_ms=candle.timestamp_ms,
+            cross_high=candle.high,
+            cross_low=candle.low,
+            cross_close=candle.close,
+            cross_action=decision.action,
+            cross_bar_close_ist=self._bar_close_dt(candle).strftime("%Y-%m-%d %H:%M"),
+            last_spread=decision.ema22 - decision.ema44,
+        )
+
+    def _default_sl(self, direction: str, candle: Candle) -> float:
+        buf = self.config.sl_buffer_pts
+        return candle.low - buf if direction == "CE" else candle.high + buf
+
+    def _evaluate_followup(self, candle: Candle, base: SignalDecision) -> SignalDecision:
+        """
+        Evaluates a closed non-cross bar inside an armed window. Every rule is evaluated and recorded
+        (shadow mode) whether enabled or not; an enabled rule that triggers returns a BUY decision.
+        Uses only this bar and earlier closed bars.
+        """
+        w = self.entry_window
+        assert w is not None
+        cfg = self.config
+        if self.position is not None:
+            self.entry_window = None
+            return base
+        n_max = max(1, int(cfg.followup_window_bars))
+        c22, c44 = self.ema22_series[-1], self.ema44_series[-1]
+        p22 = self.ema22_series[-2] if len(self.ema22_series) > 1 else None
+        if _ist_day(candle.timestamp_ms) != _ist_day(w.cross_ts_ms):
+            return self._close_window(base, "cancelled: new session")
+        if c22 is None or c44 is None or p22 is None:
+            return self._close_window(base, "cancelled: EMA values unavailable")
+        w.bars_elapsed += 1
+        sign = 1.0 if w.direction == "CE" else -1.0
+        spread = c22 - c44
+        if sign * spread <= 0:
+            return self._close_window(base, "cancelled: EMAs no longer crossed")
+        widening = sign * (spread - w.last_spread) > 0
+        w.last_spread = spread
+
+        q = self._score_bar(candle, w.direction, c22, c44, p22)
+        hhmm = self._bar_close_dt(candle).strftime("%H:%M")
+        rules: dict[str, dict] = {}
+
+        def add(name: str, enabled: bool, triggered: bool, blocked_by: list[str], sl: float, detail: str) -> None:
+            would = bool(triggered and not blocked_by)
+            first = would and name not in w.first_trigger_bar
+            if first:
+                w.first_trigger_bar[name] = w.bars_elapsed
+            rules[name] = {
+                "enabled": bool(enabled), "triggered": bool(triggered), "blocked_by": blocked_by,
+                "would_enter": would, "first": first, "sl_level": round(sl, 2), "detail": detail,
+            }
+
+        # Confirmation: the first later bar that passes every gate a cross bar must pass, with the
+        # EMA spread widening (the trend is strengthening, not fading).
+        failed = [c.name for c in q["checks"] if not c.passed]
+        add("confirm", cfg.enable_confirm_window_entry, q["passed"] and widening, [],
+            self._default_sl(w.direction, candle),
+            f"score {q['score']}, spread {'widening' if widening else 'not widening'}"
+            + (f"; failed: {', '.join(failed)}" if failed else ""))
+
+        expired = w.bars_elapsed >= n_max
+        status = "expired" if expired else "armed"
+        features = dict(q["features"])
+        features["followup"] = {
+            "window": w.to_dict(), "bar": w.bars_elapsed, "max_bars": n_max, "status": status,
+            "spread": round(spread, 2), "spread_widening": widening,
+            "in_entry_window": cfg.entry_start_ist <= hhmm <= cfg.entry_end_ist, "rules": rules,
+        }
+        if expired:
+            self.entry_window = None
+        chosen = next((r for r in FOLLOWUP_RULES if rules[r]["enabled"] and rules[r]["would_enter"]), None)
+        label = f"{w.direction} window bar {w.bars_elapsed}/{n_max} after the cross closing {w.cross_bar_close_ist[-5:]}"
+        if chosen is None:
+            shadow = [r for r in FOLLOWUP_RULES if rules[r]["would_enter"]]
+            return SignalDecision(
+                action="WAIT", direction=None, quality_score=q["score"], ema22=c22, ema44=c44, candle=candle,
+                checks=q["checks"], features=features, entry_rule="window",
+                reason=f"{label}: no enabled rule triggered"
+                + (f" (shadow: {', '.join(shadow)} would enter)" if shadow else "") + (", window expired." if expired else "."),
+            )
+        return SignalDecision(
+            action="BUY_CE" if w.direction == "CE" else "BUY_PE", direction=w.direction,  # type: ignore[arg-type]
+            quality_score=q["score"], ema22=c22, ema44=c44, candle=candle, checks=q["checks"], features=features,
+            entry_rule=chosen, sl_level=rules[chosen]["sl_level"],
+            reason=f"{chosen} follow-up entry: {label} ({rules[chosen]['detail']}).",
+        )
+
+    def _close_window(self, base: SignalDecision, status: str) -> SignalDecision:
+        w = self.entry_window
+        self.entry_window = None
+        if w is None:
+            return base
+        base.features = {"followup": {"window": w.to_dict(), "bar": w.bars_elapsed, "status": status, "rules": {}}}
+        base.entry_rule = "window"
+        base.reason = f"{w.direction} entry window {status}."
+        return base
 
     def on_spot_price(self, spot: float) -> Optional[str]:
         """
@@ -926,14 +1080,13 @@ class EMASniperStrategy:
         quality_score: int,
         now_ist: datetime,
         broker_order_id: Optional[str] = None,
+        sl_level: Optional[float] = None,
     ) -> ActivePosition:
         self.trade_counter += 1
         self.day_trades += 1
-        sl_level = (
-            signal_candle.low - self.config.sl_buffer_pts
-            if option_type == "CE"
-            else signal_candle.high + self.config.sl_buffer_pts
-        )
+        self.entry_window = None
+        if sl_level is None:
+            sl_level = self._default_sl(option_type, signal_candle)
         risk_pts = abs(signal_candle.close - sl_level)
         target = (
             signal_candle.close + self.config.target_r_mult * risk_pts

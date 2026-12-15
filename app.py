@@ -627,6 +627,9 @@ class BotRuntime:
         if decision.action == "REJECTED":
             self.log_event("WARN", decision.reason, now_ist)
             self._journal_decision(decision, closed, now_ist, "REJECTED")
+        elif decision.action == "WAIT" and decision.entry_rule == "window":
+            # Follow-up window bar with no enabled rule triggering: shadow record only
+            self._journal_decision(decision, closed, now_ist, "WINDOW")
         elif decision.action in ("BUY_CE", "BUY_PE"):
             if self.strategy.position is not None or self._order_in_flight:
                 self._journal_decision(decision, closed, now_ist, "SKIPPED: position already open")
@@ -643,9 +646,12 @@ class BotRuntime:
                 return
             before = self.strategy.trade_counter
             marker = self.events[0] if self.events else None
-            self._entry_features = {"decision_features": decision.features,
+            self._entry_features = {"decision_features": decision.features, "entry_rule": decision.entry_rule,
                                     "checks": [c.__dict__ for c in decision.checks]}
-            self._execute_entry(decision.direction, closed, decision.quality_score, now_ist)
+            if decision.entry_rule != "cross":
+                self.log_event("INFO", decision.reason, now_ist)
+            self._execute_entry(decision.direction, closed, decision.quality_score, now_ist,
+                                sl_level=decision.sl_level)
             self._entry_features = {}
             if self.strategy.trade_counter > before and self.strategy.position is not None:
                 self._journal_decision(decision, closed, now_ist, f"TAKEN: trade {self.strategy.position.trade_id}")
@@ -663,7 +669,10 @@ class BotRuntime:
             else:
                 self._maybe_retry_pending_exit(now_ist)
 
-    def _execute_entry(self, option_type: str, signal_candle: Any, quality_score: int, now_ist: datetime) -> None:
+    def _execute_entry(
+        self, option_type: str, signal_candle: Any, quality_score: int, now_ist: datetime,
+        sl_level: Optional[float] = None,
+    ) -> None:
         spot = signal_candle.close
         atm_strike = self.strategy.compute_atm_strike(spot)
 
@@ -675,7 +684,7 @@ class BotRuntime:
                 sim_ltp = 165.0
                 opt_ltp = sim_ltp + self.config.paper_slippage_pts
                 lots = self.strategy.compute_lots(
-                    opt_ltp, lot_size, self.strategy.planned_sl_pts(option_type, signal_candle)
+                    opt_ltp, lot_size, self.strategy.planned_sl_pts(option_type, signal_candle, sl_level)
                 )
                 if lots < 1:
                     self.log_event("WARN", f"Signal skipped ({option_type}): sizing gives 0 lots ({self.config.sizing_mode}).", now_ist)
@@ -694,6 +703,7 @@ class BotRuntime:
                     signal_candle=signal_candle,
                     quality_score=quality_score,
                     now_ist=now_ist,
+                    sl_level=sl_level,
                 )
                 self._stamp_entry(pos, {"ltp": sim_ltp, "bid": None, "ask": None, "spread_pct": None},
                                   signal_candle, now_ist, fill_source="SIM_LTP+slippage")
@@ -732,7 +742,7 @@ class BotRuntime:
                 )
                 return
             lot_size = contract["lot_size"]
-            sl_pts = self.strategy.planned_sl_pts(option_type, signal_candle)
+            sl_pts = self.strategy.planned_sl_pts(option_type, signal_candle, sl_level)
             lots = self.strategy.compute_lots(opt_ltp, lot_size, sl_pts)
             if lots < 1:
                 self.log_event(
@@ -808,6 +818,7 @@ class BotRuntime:
                     quality_score=quality_score,
                     now_ist=now_ist,
                     broker_order_id=order_id,
+                    sl_level=sl_level,
                 )
                 self._stamp_entry(pos, quote, signal_candle, now_ist, fill_source=fill_source,
                                   contract=contract, order_id=order_id)

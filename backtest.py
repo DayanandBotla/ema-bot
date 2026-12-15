@@ -331,8 +331,8 @@ def run_backtest(
         if strat.position is not None and close_dt.strftime("%H:%M") >= config.square_off_ist:
             finalize(opt_px(candle.close, close_ts), f"Auto Square-Off ({config.square_off_ist} IST)", close_ts)
 
-        if decision.direction is not None:
-            outcome_label: Optional[str] = None
+        if decision.direction is not None or decision.entry_rule == "window":
+            outcome_label: Optional[str] = "WINDOW" if decision.entry_rule == "window" else None
             if decision.action == "REJECTED":
                 rejected_signals += 1
                 outcome_label = "REJECTED"
@@ -347,13 +347,13 @@ def run_backtest(
                     else:
                         atm = strat.compute_atm_strike(candle.close)
                         expiry = select_expiry(close_dt, config)
-                        trade_meta = {"entry_ts": close_ts, "expiry": expiry,
+                        trade_meta = {"entry_ts": close_ts, "expiry": expiry, "entry_rule": decision.entry_rule,
                                       "dte": (expiry - close_dt.date()).days, "features": decision.features}
                         model_px = pricer.price(option_type=decision.direction, strike=atm, expiry=expiry,
                                                 entry_spot=candle.close, entry_ts_ms=close_ts,
                                                 spot=candle.close, ts_ms=close_ts)
                         entry_px = model_px + slippage_pts
-                        lots = strat.compute_lots(entry_px, lot_size, strat.planned_sl_pts(decision.direction, candle))
+                        lots = strat.compute_lots(entry_px, lot_size, strat.planned_sl_pts(decision.direction, candle, decision.sl_level))
                         if lots < 1:
                             skipped["Sizing gives 0 lots"] += 1
                             outcome_label = "SKIPPED: sizing gives 0 lots"
@@ -363,6 +363,7 @@ def run_backtest(
                                 instrument_id=atm, strike=atm, qty=lots * lot_size, lots=lots,
                                 entry_option_price=entry_px, signal_candle=candle,
                                 quality_score=decision.quality_score, now_ist=close_dt,
+                                sl_level=decision.sl_level,
                             )
                             outcome_label = f"TAKEN: trade {strat.trade_counter}"
             if on_decision is not None:

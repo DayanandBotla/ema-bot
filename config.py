@@ -84,6 +84,13 @@ class BotConfig:
     enable_no_chase_cap: bool = False
     max_chase_atr: float = 1.0
 
+    # ---- Follow-up entries after a crossover. When the cross bar does not give an entry, a window of
+    # followup_window_bars closed bars stays armed while EMA22/44 stay crossed in that direction.
+    # Every rule is evaluated and logged to decisions.jsonl on every bar of the window (shadow mode);
+    # only rules switched on can enter. All OFF by default and NOT validated on data.
+    followup_window_bars: int = 6
+    enable_confirm_window_entry: bool = False  # first later bar that passes every cross-bar gate, spread widening
+
     # Optional fixed target in R multiples of the signal-candle SL distance (off = "let it run")
     enable_r_target: bool = False
     target_r_mult: float = 2.0
@@ -167,6 +174,8 @@ class BotConfig:
             errors.append("Cost rates and paper slippage cannot be negative.")
         if min(self.max_extension_atr, self.max_prior_run_atr, self.max_gap_pct) <= 0 or self.prior_run_bars < 1:
             errors.append("Phase 2 filter thresholds must be positive (prior_run_bars >= 1).")
+        if not (1 <= self.followup_window_bars <= 24):
+            errors.append("Follow-up window must be 1-24 bars.")
         if self.max_chase_atr <= 0:
             errors.append("Max chase (ATR multiple) must be greater than 0.")
         if self.target_r_mult <= 0:

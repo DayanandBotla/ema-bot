@@ -47,6 +47,14 @@ def _write_atomic(path: Path, text: str) -> None:
     tmp_path.replace(path)
 
 
+def _ist_date(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000, tz=IST).strftime("%Y-%m-%d")
+
+
+def _is_today(ts_ms: int) -> bool:
+    return _ist_date(ts_ms) == datetime.now(IST).strftime("%Y-%m-%d")
+
+
 def _coerce_like(current: Any, value: Any) -> Any:
     """Coerces a JSON value to the type of the existing config field."""
     if isinstance(current, bool):
@@ -572,15 +580,21 @@ class BotRuntime:
                 if broker.nifty_instrument_id is None:
                     raise RuntimeError("NIFTY 50 instrument id not resolved from the scrip master.")
                 warmup = broker.fetch_historical_candles(broker.nifty_instrument_id, days=5)
+                missed: list = []
                 with self._lock:
                     if warmup:
+                        # Bars that closed while the bot was disconnected must still be checked for a stop or
+                        # a reversal, so they are replayed below instead of being loaded as plain history.
+                        seen = self.strategy.candles[-1].timestamp_ms if self.strategy.candles else self._last_bar_ts_ms
+                        if seen:
+                            missed = [c for c in warmup if c.timestamp_ms > seen and _is_today(c.timestamp_ms)]
                         merged = {c.timestamp_ms: c for c in self.strategy.candles}
-                        for c in warmup:
+                        for c in warmup[: len(warmup) - len(missed)]:
                             merged.setdefault(c.timestamp_ms, c)
                         ordered = [merged[ts] for ts in sorted(merged)]
                         self.strategy.load_history(ordered)
                         self._journal_bars(warmup, "history")
-                        self.last_spot = ordered[-1].close
+                        self.last_spot = warmup[-1].close
                         self.log_event("INFO", f"Loaded {len(warmup)} historical 5-min NIFTY candles from Sahi.")
                     else:
                         self.log_event(
@@ -592,6 +606,7 @@ class BotRuntime:
                     self._stop_if_halted_and_flat()
                     if self._stop_event.is_set():
                         return
+                self._process_missed_bars(missed, datetime.now(IST))
 
                 def on_tick(iid: int, ltp: float, ts_ms: int) -> None:
                     if self._stop_event.is_set():
@@ -953,7 +968,46 @@ class BotRuntime:
                 return
             self._process_closed_candle(closed, now_ist)
 
+    def _process_missed_bars(self, bars: list, now_ist: datetime) -> None:
+        """
+        Runs bars that closed during a disconnect through the exit rules. A missed stop or reversal exits
+        now, at the current price; a missed entry signal is journaled but never entered late.
+        """
+        with self._lock:
+            exit_reason: Optional[str] = None
+            for bar in bars:
+                outcome = self.strategy.on_candle_close(bar)
+                exit_reason = exit_reason or outcome["exit_reason"]
+                decision = outcome["entry_decision"]
+                if decision.direction is not None:
+                    self._journal_decision(decision, bar, now_ist, "SKIPPED: bar closed while disconnected")
+            if bars:
+                self._last_bar_ts_ms = bars[-1].timestamp_ms
+                self._save_state()
+                self.log_event("WARN", f"Checked {len(bars)} bar(s) that closed while disconnected.", now_ist)
+            if exit_reason and self.strategy.position is not None:
+                self._request_exit(f"{exit_reason} [seen late, after a disconnect]", now_ist)
+                self._stop_if_halted_and_flat()
+
+    def _fetch_gap_before(self, closed: Any) -> list:
+        """Bars missing between the last processed bar and `closed` in the same session."""
+        bar_ms = self.config.timeframe_min * 60_000
+        candles = self.strategy.candles
+        broker = self.broker
+        if self.config.feed_source != "SAHI" or not candles or broker is None or not broker.nifty_instrument_id:
+            return []
+        last = candles[-1].timestamp_ms
+        if closed.timestamp_ms - last <= bar_ms or _ist_date(last) != _ist_date(closed.timestamp_ms):
+            return []
+        return broker.fetch_bars_between(
+            broker.nifty_instrument_id, last + bar_ms, closed.timestamp_ms - 1, self.config.timeframe_min
+        )
+
     def _process_closed_candle(self, closed: Any, now_ist: datetime) -> None:
+        gap = self._fetch_gap_before(closed)
+        if gap:
+            self._journal_bars(gap, "history")
+            self._process_missed_bars(gap, now_ist)
         if getattr(closed, "partial", False) and self.broker is not None and self.broker.nifty_instrument_id:
             repaired = self.broker.fetch_bar(self.broker.nifty_instrument_id, closed.timestamp_ms, self.config.timeframe_min)
             if repaired is not None:
@@ -961,6 +1015,8 @@ class BotRuntime:
                 closed = repaired
         self._journal_bars([closed], "live")
         outcome = self.strategy.on_candle_close(closed)
+        self._last_bar_ts_ms = closed.timestamp_ms
+        self._save_state()
         exit_reason = outcome["exit_reason"]
         decision = outcome["entry_decision"]
 

@@ -203,6 +203,18 @@ class SahiBrokerAdapter:
                 return c
         return None
 
+    def fetch_bars_between(self, instrument_id: int, from_ms: int, to_ms: int, timeframe_min: int = 5) -> list[Candle]:
+        """Completed bars starting in [from_ms, to_ms]; empty when they cannot be read."""
+        if self.api is None or to_ms < from_ms:
+            return []
+        try:
+            raw = self.api.get_candles(instrument_id, f"{timeframe_min}m", from_ms, to_ms)
+        except Exception as exc:
+            logger.warning("Fetching missed bars failed: %s", exc)
+            return []
+        rows = raw.get("candles", []) if isinstance(raw, dict) else (raw or [])
+        return [c for c in self._parse_candle_rows(rows) if from_ms <= c.timestamp_ms <= to_ms]
+
     def get_quote_snapshot(self, instrument_id: int) -> dict[str, Optional[float]]:
         """Fetches LTP and optional bid/ask spread% for an instrument."""
         if self.api is None:

@@ -51,6 +51,15 @@ class TestBrokerStopStaysInPlace(unittest.TestCase):
         self.assertEqual([o["id"] for o in self.pos.sl_orders], ["LOST"])
         self.broker.place_catastrophe_sl.assert_not_called()
 
+    def test_exit_also_cancels_a_stop_the_bot_lost_track_of(self):
+        self.broker.list_open_sl_orders.return_value = [{"id": "LOST", "qty": 65, "trigger": 112.0}]
+        self.broker.cancel_and_confirm.return_value = CANCELLED
+        self.broker.place_market_order.return_value = {"order_ids": ["S"], "filled_qty": 65, "avg_price": 149.0,
+                                                       "partial_fill": False, "uncertain": False}
+        self.rt._execute_exit("SL", NOW)
+        self.assertEqual([c.args[0] for c in self.broker.cancel_and_confirm.call_args_list], ["SL1", "LOST"])
+        self.assertIsNone(self.rt.strategy.position)
+
     def test_price_past_an_unfilled_stop_exits(self):
         self.broker.get_order_detail_safe.return_value = {"status": "Open", "filled_qty": 0}
         self.broker.get_quote_safe.return_value = {"ltp": 112.0}

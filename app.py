@@ -1408,6 +1408,11 @@ class BotRuntime:
         quantity. Raises ExitDeferred while any stop may still be working.
         """
         filled = 0
+        # Include a stop whose placement reply was lost: left working, it could sell into a short later.
+        working = broker.list_open_sl_orders(pos.symbol) or []
+        with self._lock:
+            known = {o["id"] for o in pos.sl_orders}
+            pos.sl_orders.extend(o for o in working if o["id"] not in known)
         for order in list(pos.sl_orders):
             sl = broker.cancel_and_confirm(order["id"])
             if not sl["confirmed"]:

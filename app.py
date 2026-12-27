@@ -23,7 +23,7 @@ from config import BotConfig
 from costs import rates_from_config, round_trip_charges
 from journal import Journal
 from security import DashboardAuthMiddleware, check_bind_allowed
-from sahi_client import DEFAULT_NIFTY_FREEZE_QTY, MarketSimulator, SahiBrokerAdapter
+from sahi_client import DEFAULT_NIFTY_FREEZE_QTY, TERMINAL_STATUSES, MarketSimulator, SahiBrokerAdapter, SLPlacementError
 from strategy import ActivePosition, CandleAggregator, ClosedTrade, EMASniperStrategy, IST
 
 load_dotenv()
@@ -123,6 +123,8 @@ class BotRuntime:
         self._last_closed_context: dict = {}
         self._journal_obj: Optional[Journal] = None
         self._last_sl_poll = 0.0
+        self._sl_failures = 0
+        self._sl_next_try = 0.0
         self._entry_features: dict = {}
         self._session_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
         self._state_path = state_path or (Path(os.getenv("EMA_BOT_STATE_DIR") or BASE_DIR) / "bot_state.json")
@@ -236,7 +238,7 @@ class BotRuntime:
                 ClosedTrade(**row) for row in (data.get("closed_trades") or [])
             ]
             pos_data = data.get("position")
-            self.strategy.position = ActivePosition(**pos_data) if pos_data else None
+            self.strategy.position = ActivePosition.from_saved(pos_data) if pos_data else None
             self.strategy.day_trades = int(
                 data.get("day_trades")
                 if data.get("day_trades") is not None
@@ -424,6 +426,7 @@ class BotRuntime:
                         # Clock-driven square-off: does not depend on a spot tick arriving.
                         self._execute_exit(f"Auto Square-Off ({self.config.square_off_ist} IST, watchdog)", now_ist)
             self._poll_catastrophe_sl(now_ist)
+            self._ensure_broker_sl(now_ist)
             if elapsed > 20.0 and broker is not None:
                 self.log_event(
                     "WARN",
@@ -506,45 +509,60 @@ class BotRuntime:
                 break
             backoff = min(30.0, backoff * 2.0)
 
-    def _poll_catastrophe_sl(self, now_ist: datetime, min_interval_sec: float = 10.0) -> None:
-        """LIVE: detect a broker-side SL fill promptly instead of at the next exit attempt."""
+    def _poll_catastrophe_sl(self, now_ist: datetime, min_interval_sec: float = 5.0) -> None:
+        """
+        LIVE: checks the broker stops between exits. Books fills, drops dead stops (which
+        _ensure_broker_sl then replaces) and exits when the price fell past a stop without filling it.
+        """
         with self._lock:
             pos = self.strategy.position
             broker = self.broker
             if (
-                self.config.mode != "LIVE" or pos is None or broker is None or not pos.catastrophe_sl_order_id
+                self.config.mode != "LIVE" or pos is None or broker is None or not pos.sl_orders
                 or self._order_in_flight or time.monotonic() - self._last_sl_poll < min_interval_sec
             ):
                 return
             self._last_sl_poll = time.monotonic()
-            sl_id = pos.catastrophe_sl_order_id
-        detail = broker.get_order_detail_safe(sl_id) or {}
-        status = detail.get("status", "")
-        filled = int(detail.get("filled_qty") or 0)
-        avg = float(detail.get("avg_price") or 0) / 100.0
+            orders = list(pos.sl_orders)
+        details = {o["id"]: broker.get_order_detail_safe(o["id"]) or {} for o in orders}
+        ltp = float((broker.get_quote_safe(pos.instrument_id) or {}).get("ltp") or 0)
         with self._lock:
-            if self.strategy.position is not pos or pos.catastrophe_sl_order_id != sl_id:
+            if self.strategy.position is not pos or self._order_in_flight:
                 return
-            if status in ("Rejected", "Cancelled") and filled == 0:
-                pos.catastrophe_sl_order_id = None
+            filled_now = 0
+            jumped = False
+            for order in orders:
+                if order not in pos.sl_orders:
+                    continue
+                detail = details[order["id"]]
+                status = detail.get("status", "")
+                filled = int(detail.get("filled_qty") or 0)
+                avg = float(detail.get("avg_price") or 0) / 100.0
+                if status in TERMINAL_STATUSES:
+                    pos.sl_orders.remove(order)
+                    if filled > 0:
+                        filled_now += filled
+                        self.strategy.reduce_position(filled, avg or pos.current_option_price)
+                    else:
+                        self.log_event(
+                            "ERROR", f"Catastrophe SL {order['id']} is {status}; {pos.symbol} has no broker-side SL for "
+                            f"{order['qty']} qty.", now_ist)
+                elif status and 0 < ltp < float(order.get("trigger") or 0):
+                    jumped = True
+            self._save_state()
+            if filled_now and pos.qty <= 0:
+                broker.unsubscribe_extra([pos.instrument_id])
+                trade = self._close_with_costs(pos.partial_exit_value_rs / max(1, pos.original_qty),
+                                               "Catastrophe SL filled at broker", now_ist, {}, "BROKER_SL_AVG")
+                self._clear_pending_exit()
                 self._save_state()
-                self.log_event("ERROR", f"Catastrophe SL {sl_id} is {status}; {pos.symbol} has no broker-side SL.", now_ist)
-                return
-            if status == "Completed" and filled > 0:
-                pos.catastrophe_sl_order_id = None
-                self.strategy.reduce_position(filled, avg or pos.current_option_price)
-                if pos.qty <= 0:
-                    broker.unsubscribe_extra([pos.instrument_id])
-                    trade = self._close_with_costs(avg or pos.current_option_price, "Catastrophe SL filled at broker",
-                                                   now_ist, {}, "BROKER_SL_AVG")
-                    self._clear_pending_exit()
-                    self._save_state()
-                    if trade:
-                        self._log_trade_exit(trade, trade.exit_reason, now_ist)
-                    self._stop_if_halted_and_flat()
-                else:
-                    self._save_state()
-                    self._mark_pending_exit(f"Catastrophe SL filled {filled} qty; selling remainder")
+                if trade:
+                    self._log_trade_exit(trade, trade.exit_reason, now_ist)
+                self._stop_if_halted_and_flat()
+            elif filled_now:
+                self._request_exit(f"Catastrophe SL filled {filled_now} qty; selling remainder", now_ist)
+            elif jumped and not self._pending_exit_reason:
+                self._request_exit(f"Option at ₹{ltp:.2f} fell past the broker SL without filling it", now_ist)
 
     def _reconcile_with_broker(self, broker: SahiBrokerAdapter) -> None:
         """
@@ -561,10 +579,11 @@ class BotRuntime:
                     self.strategy.halted_reason = f"Cannot verify restored position {pos.symbol} at broker; entries halted."
                 self.log_event("ERROR", self.strategy.halted_reason, now_ist)
             elif net <= 0:
-                sl = broker.cancel_and_confirm(pos.catastrophe_sl_order_id) if pos.catastrophe_sl_order_id else None
                 px = pos.current_option_price
-                if sl and sl.get("filled_qty") and sl.get("avg_price"):
-                    px = sl["avg_price"]
+                for order in pos.sl_orders:
+                    sl = broker.cancel_and_confirm(order["id"])
+                    if sl.get("filled_qty") and sl.get("avg_price"):
+                        px = sl["avg_price"]
                 with self._lock:
                     trade = self._close_with_costs(px, "Reconciled: broker shows flat", now_ist, {}, "RECONCILED_APPROX")
                     self._save_state()
@@ -579,10 +598,6 @@ class BotRuntime:
                     with self._lock:
                         pos.qty = net
                         self._save_state()
-                if pos.catastrophe_sl_order_id:
-                    detail = broker.get_order_detail_safe(pos.catastrophe_sl_order_id) or {}
-                    if detail.get("status") in ("Rejected", "Cancelled"):
-                        self.log_event("ERROR", f"Catastrophe SL for {pos.symbol} is {detail.get('status')}; position has no broker SL.", now_ist)
                 self.log_event("INFO", f"Reconciled restored position {pos.symbol}: broker net qty {net}.", now_ist)
         else:
             rows = broker.list_open_option_positions()
@@ -661,8 +676,8 @@ class BotRuntime:
                 target_reason = self.strategy.on_spot_price(spot)
                 if len(self.strategy.position.shadow_exits) != shadow_before:
                     self._save_state()
-                if target_reason and not self._order_in_flight and not self._pending_exit_reason:
-                    self._execute_exit(target_reason, now_ist)
+                if target_reason and not self._pending_exit_reason:
+                    self._request_exit(target_reason, now_ist)
 
             if self.config.feed_source == "SIMULATOR" and self.strategy.position is not None:
                 pos = self.strategy.position
@@ -685,8 +700,8 @@ class BotRuntime:
         exit_reason = outcome["exit_reason"]
         decision = outcome["entry_decision"]
 
-        if exit_reason and self.strategy.position is not None and not self._order_in_flight:
-            self._execute_exit(exit_reason, now_ist)
+        if exit_reason and self.strategy.position is not None:
+            self._request_exit(exit_reason, now_ist)
             self._stop_if_halted_and_flat()
 
         if decision.action == "REJECTED":
@@ -788,7 +803,6 @@ class BotRuntime:
             self._order_in_flight = True
             broker = self.broker
             is_live = self.config.mode == "LIVE"
-            cat_sl_pct = self.config.broker_catastrophe_sl_pct
 
         try:
             contract = broker.find_atm_option(spot, option_type, now_ist)
@@ -823,7 +837,6 @@ class BotRuntime:
                 return
             qty = lots * lot_size
             order_id = None
-            cat_sl_id = None
             # PAPER: pay the ask (or LTP + slippage) like a real market buy would
             fill_price = float(ask) if ask else opt_ltp + self.config.paper_slippage_pts
             fill_source = "PAPER_ASK" if ask else "PAPER_LTP+slippage"
@@ -893,27 +906,10 @@ class BotRuntime:
                                   contract=contract, order_id=order_id)
                 self._save_state()
 
-            if is_live:
-                try:
-                    cat_sl_id = broker.place_catastrophe_sl(
-                        symbol=contract["symbol"],
-                        qty=qty,
-                        entry_price_rs=fill_price,
-                        sl_pct=cat_sl_pct,
-                        tick_size=contract["tick_size"],
-                    )
-                    with self._lock:
-                        if self.strategy.position is pos:
-                            pos.catastrophe_sl_order_id = cat_sl_id
-                            self._save_state()
-                except Exception as sl_exc:
-                    self.log_event(
-                        "ERROR",
-                        f"Catastrophe SL placement failed for {contract['symbol']} (position still open!): {sl_exc}",
-                        now_ist,
-                    )
-
-            broker.subscribe_extra([contract["id"]])
+            try:
+                broker.subscribe_extra([contract["id"]])
+            except Exception as sub_exc:  # the stale-price check falls back to polled quotes
+                self.log_event("ERROR", f"Live price subscription failed for {contract['symbol']}: {sub_exc}", now_ist)
             self.log_event(
                 "TRADE",
                 f"[{self.config.mode}] BUY {pos.symbol} | Qty={pos.qty} ({pos.lots}L) @ ₹{pos.entry_option_price:.2f} | "
@@ -925,6 +921,115 @@ class BotRuntime:
         finally:
             with self._lock:
                 self._order_in_flight = False
+        self._sl_failures = 0
+        self._sl_next_try = 0.0
+        self._ensure_broker_sl(now_ist)
+
+    def _request_exit(self, reason: str, now_ist: datetime) -> None:
+        """Exits now, or queues the exit when another order is in flight so the signal is never dropped."""
+        with self._lock:
+            if self.strategy.position is None:
+                return
+            if not self._order_in_flight:
+                self._execute_exit(reason, now_ist)
+            elif not self._pending_exit_reason:
+                self._pending_exit_reason = reason
+                self._pending_exit_next_try = 0.0
+
+    def _ensure_broker_sl(self, now_ist: datetime) -> None:
+        """
+        LIVE: keeps working broker stops covering exactly the open quantity. Replaces rejected or
+        cancelled stops, and exits the position when none can be placed after three attempts.
+        """
+        with self._lock:
+            pos = self.strategy.position
+            broker = self.broker
+            if (
+                self.config.mode != "LIVE" or pos is None or broker is None or self._order_in_flight
+                or pos.sell_uncertain or pos.qty <= 0
+            ):
+                return
+            if pos.sl_covered_qty == pos.qty:
+                self._sl_failures = 0
+                return
+            if time.monotonic() < self._sl_next_try:
+                return
+            self._order_in_flight = True
+            contract = self._active_contract or {}
+            tick = float(contract.get("tick_size") or 0.05)
+            trigger = SahiBrokerAdapter.catastrophe_trigger(
+                pos.entry_option_price, self.config.broker_catastrophe_sl_pct, tick
+            )
+        exit_reason: Optional[str] = None
+        try:
+            # An earlier attempt may have reached the exchange although its reply was lost: use the order book.
+            working = broker.list_open_sl_orders(pos.symbol)
+            if working is None:
+                raise RuntimeError("order book unreadable, cannot rule out a duplicate stop")
+            with self._lock:
+                known = {o["id"] for o in pos.sl_orders}
+                pos.sl_orders.extend(o for o in working if o["id"] not in known)
+            if pos.sl_covered_qty > pos.qty:
+                self._cancel_broker_sls(broker, pos)
+            missing = pos.qty - pos.sl_covered_qty
+            if missing > 0:
+                ltp = (broker.get_quote_safe(pos.instrument_id) or {}).get("ltp")
+                if ltp and float(ltp) <= trigger:
+                    exit_reason = f"Option at ₹{float(ltp):.2f}, already at or below the broker SL level ₹{trigger:.2f}"
+                else:
+                    placed = broker.place_catastrophe_sl(
+                        symbol=pos.symbol, qty=missing, trigger_rs=trigger,
+                        freeze_qty=int(contract.get("freeze_quantity") or DEFAULT_NIFTY_FREEZE_QTY),
+                        lot_size=int(contract.get("lot_size") or self.config.default_lot_size),
+                    )
+                    with self._lock:
+                        pos.sl_orders.extend(placed)
+                    self.log_event("INFO", f"Broker SL working for {pos.symbol}: {missing} qty, trigger ₹{trigger:.2f}.", now_ist)
+            self._sl_failures = 0
+        except Exception as exc:
+            if isinstance(exc, SLPlacementError):
+                with self._lock:
+                    pos.sl_orders.extend(exc.placed)
+            self._sl_failures += 1
+            self._sl_next_try = time.monotonic() + 5.0
+            self.log_event(
+                "ERROR",
+                f"Catastrophe SL placement failed for {pos.symbol} (attempt {self._sl_failures} of 3, position open "
+                f"without full broker SL): {exc}",
+                now_ist,
+            )
+            if self._sl_failures >= 3:
+                exit_reason = "No broker SL could be placed after 3 attempts"
+        finally:
+            with self._lock:
+                self._order_in_flight = False
+                self._save_state()
+        if pos.qty <= 0:
+            exit_reason = "Catastrophe SL filled at broker"
+        if exit_reason and not self._pending_exit_reason:
+            self._request_exit(exit_reason, now_ist)
+            self._stop_if_halted_and_flat()
+
+    def _cancel_broker_sls(self, broker: SahiBrokerAdapter, pos: ActivePosition) -> int:
+        """
+        Cancels every broker stop and books whatever they had already filled. Returns the filled
+        quantity. Raises ExitDeferred while any stop may still be working.
+        """
+        filled = 0
+        for order in list(pos.sl_orders):
+            sl = broker.cancel_and_confirm(order["id"])
+            if not sl["confirmed"]:
+                raise ExitDeferred(
+                    f"catastrophe SL {order['id']} not confirmed cancelled "
+                    f"(status {sl['status']}); SELL withheld to avoid a double sell"
+                )
+            with self._lock:
+                if sl["filled_qty"] > 0:
+                    self.strategy.reduce_position(sl["filled_qty"], sl["avg_price"] or pos.current_option_price)
+                    filled += sl["filled_qty"]
+                pos.sl_orders.remove(order)
+                self._save_state()
+        return filled
 
     def _execute_exit(self, reason: str, now_ist: datetime) -> Any:
         """
@@ -957,18 +1062,16 @@ class BotRuntime:
         trade = None
         try:
             if is_live:
-                if pos.catastrophe_sl_order_id:
-                    sl = broker.cancel_and_confirm(pos.catastrophe_sl_order_id)
-                    if not sl["confirmed"]:
-                        raise ExitDeferred(
-                            f"catastrophe SL {pos.catastrophe_sl_order_id} not confirmed cancelled "
-                            f"(status {sl['status']}); SELL withheld to avoid a double sell"
-                        )
+                sl_filled = self._cancel_broker_sls(broker, pos)
+                if sl_filled:
+                    reason = f"{reason} (Catastrophe SL filled {sl_filled} qty)"
+                if pos.qty > 0 and pos.sell_uncertain:
+                    net = broker.get_net_qty(pos.symbol)
+                    if net is None:
+                        raise ExitDeferred("earlier SELL outcome still unknown; not selling again until positions are readable")
                     with self._lock:
-                        if sl["filled_qty"] > 0:
-                            self.strategy.reduce_position(sl["filled_qty"], sl["avg_price"] or pos.current_option_price)
-                            reason = f"{reason} (Catastrophe SL filled {sl['filled_qty']} qty)"
-                        pos.catastrophe_sl_order_id = None
+                        pos.sell_uncertain = False
+                        self.strategy.reduce_position(pos.qty - max(0, net), pos.current_option_price)
                         self._save_state()
 
                 if pos.qty > 0:
@@ -982,6 +1085,9 @@ class BotRuntime:
                     if fill.get("uncertain"):
                         net = broker.get_net_qty(pos.symbol)
                         if net is None:
+                            with self._lock:
+                                pos.sell_uncertain = True
+                                self._save_state()
                             raise ExitDeferred("SELL outcome unknown and broker positions unreadable")
                         with self._lock:
                             if net < pos.qty:
@@ -1014,10 +1120,13 @@ class BotRuntime:
             with self._lock:
                 self._mark_pending_exit(reason)
             self.log_event("ERROR", f"EXIT NOT COMPLETE ({pos.symbol}): {exc}. Will retry.", now_ist)
-            return None
         finally:
             with self._lock:
                 self._order_in_flight = False
+        # The exit failed after its stops were cancelled: protect the position until the retry.
+        self._sl_next_try = 0.0
+        self._ensure_broker_sl(now_ist)
+        return None
 
     def _stamp_entry(
         self,

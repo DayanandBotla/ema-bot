@@ -153,7 +153,10 @@ class ActivePosition:
     entry_time_ist: str
     quality_score: int
     broker_order_id: Optional[str] = None
-    catastrophe_sl_order_id: Optional[str] = None
+    # Working broker-side stop orders: [{"id", "qty", "trigger"}] (several when qty exceeds the freeze limit)
+    sl_orders: list = field(default_factory=list)
+    # True after a SELL whose outcome could not be read: nothing may be sold until broker quantity is known
+    sell_uncertain: bool = False
     peak_pnl_rs: float = 0.0
     locked_profit_rs: Optional[float] = None
     tsl_active: bool = False
@@ -176,6 +179,19 @@ class ActivePosition:
     def __post_init__(self) -> None:
         if not self.original_qty:
             self.original_qty = self.qty
+
+    @classmethod
+    def from_saved(cls, data: dict) -> "ActivePosition":
+        """Restores a saved position, accepting state files written by older versions."""
+        data = dict(data)
+        legacy_sl = data.pop("catastrophe_sl_order_id", None)
+        if legacy_sl and not data.get("sl_orders"):
+            data["sl_orders"] = [{"id": legacy_sl, "qty": data.get("qty", 0), "trigger": 0.0}]
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+
+    @property
+    def sl_covered_qty(self) -> int:
+        return sum(int(o["qty"]) for o in self.sl_orders)
 
     @property
     def unrealized_pnl_rs(self) -> float:

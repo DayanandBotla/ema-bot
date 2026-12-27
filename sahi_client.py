@@ -15,6 +15,17 @@ logger = logging.getLogger("sahi_sniper.broker")
 # NSE NIFTY index-option freeze limit: 1,755 units (27 lots of 65) as of Dec 2026.
 DEFAULT_NIFTY_FREEZE_QTY = 1755
 
+# Order statuses after which nothing more can fill. PartialFilled = partly filled, remainder cancelled.
+TERMINAL_STATUSES = ("Completed", "PartialFilled", "Rejected", "Cancelled")
+
+
+class SLPlacementError(RuntimeError):
+    """A broker stop could not be fully placed. `placed` lists the slices that are working."""
+
+    def __init__(self, message: str, placed: list[dict]):
+        super().__init__(message)
+        self.placed = placed
+
 
 class SahiBrokerAdapter:
     """
@@ -424,14 +435,13 @@ class SahiBrokerAdapter:
             remaining -= slice_qty
 
         # Verify fills per Sahi docs ("Accepted is not placed: check status")
-        terminal_statuses = ("Completed", "Rejected", "Cancelled")
         filled_qty = 0
         weighted_px_sum = 0.0
         rejections: list[str] = list(errors)
         for oid in order_ids:
             detail = self._wait_for_terminal_status(oid)
             status = detail.get("status", "")
-            if status not in terminal_statuses:
+            if status not in TERMINAL_STATUSES:
                 logger.warning("Order %s still non-terminal (%s); cancelling remainder.", oid, status or "unknown")
                 self.cancel_order_safe(oid)
                 detail = self._wait_for_terminal_status(oid, timeout_sec=2.0) or detail
@@ -441,9 +451,9 @@ class SahiBrokerAdapter:
             if fq > 0:
                 filled_qty += fq
                 weighted_px_sum += avg_px * fq
-            if status in ("Rejected", "Cancelled"):
+            if status in ("Rejected", "Cancelled", "PartialFilled"):
                 rejections.append(f"{oid}: {status} ({detail.get('rejection_reason') or 'no reason'})")
-            elif status not in terminal_statuses:
+            elif status not in TERMINAL_STATUSES:
                 uncertain = True
                 rejections.append(f"{oid}: stuck in {status or 'unknown'}")
 
@@ -474,14 +484,14 @@ class SahiBrokerAdapter:
             logger.warning("get_order_detail(%s) failed before cancel: %s", order_id, exc)
             detail = {}
         status = detail.get("status", "")
-        if status not in ("Completed", "Rejected", "Cancelled"):
+        if status not in TERMINAL_STATUSES:
             try:
                 self.api.cancel_order(order_id)
             except Exception as exc:
                 logger.warning("Cancel order %s raised: %s", order_id, exc)
             detail = self._wait_for_terminal_status(order_id, timeout_sec=timeout_sec) or detail
             status = detail.get("status", "")
-        confirmed = status in ("Completed", "Rejected", "Cancelled")
+        confirmed = status in TERMINAL_STATUSES
         return {
             "confirmed": confirmed,
             "status": status or "unknown",
@@ -496,62 +506,94 @@ class SahiBrokerAdapter:
             time.sleep(0.4)
             try:
                 last_detail = self.api.get_order_detail(order_id)
-                if last_detail.get("status") in ("Completed", "Rejected", "Cancelled"):
+                if last_detail.get("status") in TERMINAL_STATUSES:
                     return last_detail
             except Exception as exc:
                 logger.warning("Polling order %s: %s", order_id, exc)
         return last_detail
+
+    @staticmethod
+    def catastrophe_trigger(entry_price_rs: float, sl_pct: float, tick_size: float = 0.05) -> float:
+        raw = max(tick_size * 2, entry_price_rs * (1.0 - sl_pct / 100.0))
+        return round(round(raw / tick_size) * tick_size, 2)
 
     def place_catastrophe_sl(
         self,
         *,
         symbol: str,
         qty: int,
-        entry_price_rs: float,
-        sl_pct: float,
-        tick_size: float = 0.05,
+        trigger_rs: float,
+        freeze_qty: int = DEFAULT_NIFTY_FREEZE_QTY,
+        lot_size: int = 1,
         confirm_timeout_sec: float = 2.0,
-    ) -> Optional[str]:
-        """Places a broker-side SL-LMT safety net order in LIVE mode."""
+    ) -> list[dict]:
+        """
+        Places the broker-side stop, one order per freeze-quantity slice, and returns the working
+        orders as [{"id", "qty", "trigger"}]. Raises SLPlacementError if any slice failed.
+
+        Sahi converts SL-MKT once into a limit order a small protection % below the trigger, so a fast
+        fall can jump past it and leave it unfilled; the caller must watch for that.
+        """
         from sahiapi import SahiAPI
 
-        if sl_pct <= 0:
-            return None
-        raw_trigger = max(tick_size * 2, entry_price_rs * (1.0 - sl_pct / 100.0))
-        trigger_rs = round(round(raw_trigger / tick_size) * tick_size, 2)
-        # SL-MKT (with exchange market protection) instead of SL-LMT: a limit 2% under the
-        # trigger can be jumped by a gap and leave the position unprotected.
-        res = self.api.place_order(
-            exchange_segment=SahiAPI.EXCHANGE_SEGMENT_NFO,
-            symbol=symbol,
-            txn_type=SahiAPI.TXN_TYPE_SELL,
-            qty=qty,
-            order_type=SahiAPI.ORDER_TYPE_SL_MARKET,
-            product=SahiAPI.PRODUCT_INTRADAY,
-            validity=SahiAPI.VALIDITY_DAY,
-            price=0,
-            trigger_price=int(round(trigger_rs * 100)),
-            market_protection=-1,
-        )
-        ids = res.get("order_ids", [])
-        sl_id = ids[0] if ids else None
-        if not sl_id:
-            raise RuntimeError("Catastrophe SL order returned no order id")
-        # Poll briefly: a rejection can arrive after the first status read.
-        deadline = time.time() + confirm_timeout_sec
-        while True:
-            detail = self.get_order_detail_safe(sl_id) or {}
-            status = detail.get("status", "")
-            if status in ("Rejected", "Cancelled"):
-                raise RuntimeError(
-                    f"Catastrophe SL order {sl_id} {status}: {detail.get('rejection_reason') or 'unknown'}"
+        cap = self.lot_aligned_slice(freeze_qty, lot_size)
+        placed: list[dict] = []
+        remaining = qty
+        while remaining > 0:
+            slice_qty = min(remaining, cap)
+            try:
+                res = self.api.place_order(
+                    exchange_segment=SahiAPI.EXCHANGE_SEGMENT_NFO,
+                    symbol=symbol,
+                    txn_type=SahiAPI.TXN_TYPE_SELL,
+                    qty=slice_qty,
+                    order_type=SahiAPI.ORDER_TYPE_SL_MARKET,
+                    product=SahiAPI.PRODUCT_INTRADAY,
+                    validity=SahiAPI.VALIDITY_DAY,
+                    price=0,
+                    trigger_price=int(round(trigger_rs * 100)),
+                    market_protection=-1,
                 )
-            if status and status not in ("", "Accepted", "Pending", "Validation Pending"):
-                break
-            if time.time() >= deadline:
-                break
-            time.sleep(0.4)
-        return sl_id
+            except Exception as exc:
+                raise SLPlacementError(f"placing {slice_qty} qty raised: {exc}", placed) from exc
+            ids = (res or {}).get("order_ids", [])
+            if not ids:
+                raise SLPlacementError("Catastrophe SL order returned no order id", placed)
+            # Poll briefly: a rejection can arrive after the first status read.
+            deadline = time.time() + confirm_timeout_sec
+            while True:
+                detail = self.get_order_detail_safe(ids[0]) or {}
+                status = detail.get("status", "")
+                if status in ("Rejected", "Cancelled"):
+                    raise SLPlacementError(
+                        f"order {ids[0]} {status}: {detail.get('rejection_reason') or 'unknown'}", placed
+                    )
+                if status or time.time() >= deadline:
+                    break
+                time.sleep(0.4)
+            placed.append({"id": ids[0], "qty": slice_qty, "trigger": trigger_rs})
+            remaining -= slice_qty
+        return placed
+
+    def list_open_sl_orders(self, symbol: str) -> Optional[list[dict]]:
+        """Working SELL stop orders on `symbol` in today's order book, or None when it cannot be read."""
+        if self.api is None:
+            return None
+        try:
+            rows = (self.api.get_order_list() or {}).get("orders") or []
+            return [
+                {
+                    "id": str(r["order_id"]),
+                    "qty": int(r.get("qty") or 0) - int(r.get("filled_qty") or 0),
+                    "trigger": float(r.get("trigger_price") or 0) / 100.0,
+                }
+                for r in rows
+                if r.get("symbol") == symbol and r.get("txn_type") == "S"
+                and str(r.get("order_type", "")).startswith("SL") and r.get("status") in ("Open", "OpenPartial")
+            ]
+        except Exception as exc:
+            logger.warning("get_order_list failed: %s", exc)
+            return None
 
     def cancel_order_safe(self, order_id: Optional[str]) -> None:
         if not order_id or self.api is None:

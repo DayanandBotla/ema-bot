@@ -60,7 +60,7 @@ class TestExecutionAndState(unittest.TestCase):
                 qty=65, lots=1, entry_option_price=160.0, signal_candle=sig, quality_score=100,
                 now_ist=now, broker_order_id="BUY1",
             )
-            pos.catastrophe_sl_order_id = "SL1"
+            pos.sl_orders = [{"id": "SL1", "qty": pos.qty, "trigger": 112.0}]
 
             trade = rt._execute_exit("5m Close SL Hit", now)
             self.assertIsNotNone(trade)
@@ -83,6 +83,9 @@ class TestExecutionAndState(unittest.TestCase):
                 "order_ids": ["BUY777"], "filled_qty": 65, "avg_price": 156.0, "rejections": [], "partial_fill": False,
             }
             broker.place_catastrophe_sl.side_effect = RuntimeError("SL rejected")
+            broker.get_buy_margin.return_value = None
+            broker.list_open_sl_orders.return_value = []
+            broker.get_quote_safe.return_value = {"ltp": 155.0}
             rt.broker = broker
 
             now = datetime(2026, 12, 11, 10, 30, tzinfo=IST)

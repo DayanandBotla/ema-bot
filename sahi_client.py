@@ -15,6 +15,40 @@ logger = logging.getLogger("sahi_sniper.broker")
 # NSE NIFTY index-option freeze limit: 1,755 units (27 lots of 65) as of Dec 2026.
 DEFAULT_NIFTY_FREEZE_QTY = 1755
 
+# Order statuses after which nothing more can fill. PartialFilled = partly filled, remainder cancelled.
+TERMINAL_STATUSES = ("Completed", "PartialFilled", "Rejected", "Cancelled")
+
+
+# Sahi allows 100 logins per key per trading day, so every reconnect in this process shares one login.
+# Held in memory only: (key_id, secret) -> {"api", "instruments", "expires_at"}.
+_LOGINS: dict[tuple[str, str], dict[str, Any]] = {}
+_LAST_LOGIN: dict[tuple[str, str], float] = {}
+# If Sahi rejects a login this soon after granting it, a new one would not help and only uses up the limit.
+MIN_RELOGIN_SEC = 300.0
+
+
+def is_network_error(exc: Exception) -> bool:
+    """True for an outage (no connection, timeout, HTTP 5xx), as opposed to a refused login."""
+    try:
+        from sahiapi import SahiConnectionException, SahiServerException, SahiTimeoutException
+    except ImportError:
+        return False
+    return isinstance(exc, (SahiConnectionException, SahiServerException, SahiTimeoutException))
+
+
+def _next_token_expiry(now_ist: datetime) -> datetime:
+    """Sahi tokens end at 06:00 IST."""
+    six = now_ist.replace(hour=6, minute=0, second=0, microsecond=0)
+    return six if now_ist < six else six + timedelta(days=1)
+
+
+class SLPlacementError(RuntimeError):
+    """A broker stop could not be fully placed. `placed` lists the slices that are working."""
+
+    def __init__(self, message: str, placed: list[dict]):
+        super().__init__(message)
+        self.placed = placed
+
 
 class SahiBrokerAdapter:
     """
@@ -37,12 +71,32 @@ class SahiBrokerAdapter:
         self._subscribed_ids: set[int] = set()
 
     def connect(self) -> dict:
+        """Uses the day's existing Sahi login if it still works; otherwise logs in."""
         try:
-            from sahiapi import SahiAPI
+            from sahiapi import SahiAPI, SahiAuthenticationException
         except ImportError as exc:
             raise RuntimeError(
                 "sahiapi is not installed. Run: pip install sahiapi pyotp"
             ) from exc
+
+        key = (self.config.sahi_key_id.strip(), self.config.sahi_secret.strip())
+        login = _LOGINS.get(key)
+        if login and login["expires_at"] - datetime.now(IST) > timedelta(minutes=1):
+            try:
+                profile = login["api"].get_profile()
+            except SahiAuthenticationException:
+                _LOGINS.pop(key, None)
+                logger.warning("Sahi no longer accepts the existing login; logging in again.")
+            else:
+                self.api = login["api"]
+                self._instruments_cache = login["instruments"] or self.api.get_instruments()
+                self.nifty_instrument_id = self._find_nifty_index_id()
+                login["instruments"] = self._instruments_cache
+                return profile
+
+        since = time.monotonic() - _LAST_LOGIN.get(key, -math.inf)
+        if since < MIN_RELOGIN_SEC:
+            raise RuntimeError(f"Sahi rejected a login granted {since:.0f}s ago; not logging in again yet.")
 
         kwargs: dict[str, Any] = {
             "key_id": self.config.sahi_key_id.strip(),
@@ -53,9 +107,16 @@ class SahiBrokerAdapter:
             kwargs["totp"] = pyotp.TOTP(self.config.sahi_totp_secret.strip()).now()
 
         self.api = SahiAPI.from_credentials(**kwargs)
+        _LAST_LOGIN[key] = time.monotonic()
+        # Kept before the calls below, so a network error in them does not cost another login.
+        login = _LOGINS[key] = {
+            "api": self.api, "instruments": None,
+            "expires_at": self.api.token_expires_at or _next_token_expiry(datetime.now(IST)),
+        }
         profile = self.api.get_profile()
         self._instruments_cache = self.api.get_instruments()
         self.nifty_instrument_id = self._find_nifty_index_id()
+        login["instruments"] = self._instruments_cache
         logger.info("Connected to Sahi API. NIFTY 50 instrument_id=%s", self.nifty_instrument_id)
         return profile
 
@@ -191,6 +252,18 @@ class SahiBrokerAdapter:
             if c.timestamp_ms == bar_start_ms:
                 return c
         return None
+
+    def fetch_bars_between(self, instrument_id: int, from_ms: int, to_ms: int, timeframe_min: int = 5) -> list[Candle]:
+        """Completed bars starting in [from_ms, to_ms]; empty when they cannot be read."""
+        if self.api is None or to_ms < from_ms:
+            return []
+        try:
+            raw = self.api.get_candles(instrument_id, f"{timeframe_min}m", from_ms, to_ms)
+        except Exception as exc:
+            logger.warning("Fetching missed bars failed: %s", exc)
+            return []
+        rows = raw.get("candles", []) if isinstance(raw, dict) else (raw or [])
+        return [c for c in self._parse_candle_rows(rows) if from_ms <= c.timestamp_ms <= to_ms]
 
     def get_quote_snapshot(self, instrument_id: int) -> dict[str, Optional[float]]:
         """Fetches LTP and optional bid/ask spread% for an instrument."""
@@ -338,6 +411,28 @@ class SahiBrokerAdapter:
                 return None
         return net
 
+    def get_buy_margin(self, symbol: str, qty: int) -> Optional[dict]:
+        """{"required", "available"} in rupees for a market BUY, or None when it cannot be read."""
+        from sahiapi import SahiAPI
+
+        try:
+            res = self.api.get_order_margin(
+                exchange_segment=SahiAPI.EXCHANGE_SEGMENT_NFO, symbol=symbol, txn_type=SahiAPI.TXN_TYPE_BUY, qty=qty,
+                order_type=SahiAPI.ORDER_TYPE_MARKET, product=SahiAPI.PRODUCT_INTRADAY,
+                validity=SahiAPI.VALIDITY_DAY, price=0,
+            )
+            return {"required": float(res["required_margin"]) / 100.0, "available": float(res["available_margin"]) / 100.0}
+        except Exception as exc:
+            logger.warning("Margin check for %s failed: %s", symbol, exc)
+            return None
+
+    def get_net_avg_price(self, symbol: str) -> Optional[float]:
+        """Average price (rupees) of the broker's net position in `symbol`, or None when unavailable."""
+        for row in self.get_positions_safe():
+            if isinstance(row, dict) and row.get("symbol") == symbol and int(row.get("net_qty") or 0) != 0:
+                return float(row.get("net_avg_price") or 0) / 100.0 or None
+        return None
+
     def list_open_option_positions(self) -> Optional[list[dict]]:
         """Broker rows with non-zero net_qty in NFO NIFTY options, or None if unreadable."""
         if self.api is None or not hasattr(self.api, "get_positions"):
@@ -424,14 +519,13 @@ class SahiBrokerAdapter:
             remaining -= slice_qty
 
         # Verify fills per Sahi docs ("Accepted is not placed: check status")
-        terminal_statuses = ("Completed", "Rejected", "Cancelled")
         filled_qty = 0
         weighted_px_sum = 0.0
         rejections: list[str] = list(errors)
         for oid in order_ids:
             detail = self._wait_for_terminal_status(oid)
             status = detail.get("status", "")
-            if status not in terminal_statuses:
+            if status not in TERMINAL_STATUSES:
                 logger.warning("Order %s still non-terminal (%s); cancelling remainder.", oid, status or "unknown")
                 self.cancel_order_safe(oid)
                 detail = self._wait_for_terminal_status(oid, timeout_sec=2.0) or detail
@@ -441,9 +535,9 @@ class SahiBrokerAdapter:
             if fq > 0:
                 filled_qty += fq
                 weighted_px_sum += avg_px * fq
-            if status in ("Rejected", "Cancelled"):
+            if status in ("Rejected", "Cancelled", "PartialFilled"):
                 rejections.append(f"{oid}: {status} ({detail.get('rejection_reason') or 'no reason'})")
-            elif status not in terminal_statuses:
+            elif status not in TERMINAL_STATUSES:
                 uncertain = True
                 rejections.append(f"{oid}: stuck in {status or 'unknown'}")
 
@@ -474,14 +568,14 @@ class SahiBrokerAdapter:
             logger.warning("get_order_detail(%s) failed before cancel: %s", order_id, exc)
             detail = {}
         status = detail.get("status", "")
-        if status not in ("Completed", "Rejected", "Cancelled"):
+        if status not in TERMINAL_STATUSES:
             try:
                 self.api.cancel_order(order_id)
             except Exception as exc:
                 logger.warning("Cancel order %s raised: %s", order_id, exc)
             detail = self._wait_for_terminal_status(order_id, timeout_sec=timeout_sec) or detail
             status = detail.get("status", "")
-        confirmed = status in ("Completed", "Rejected", "Cancelled")
+        confirmed = status in TERMINAL_STATUSES
         return {
             "confirmed": confirmed,
             "status": status or "unknown",
@@ -496,62 +590,94 @@ class SahiBrokerAdapter:
             time.sleep(0.4)
             try:
                 last_detail = self.api.get_order_detail(order_id)
-                if last_detail.get("status") in ("Completed", "Rejected", "Cancelled"):
+                if last_detail.get("status") in TERMINAL_STATUSES:
                     return last_detail
             except Exception as exc:
                 logger.warning("Polling order %s: %s", order_id, exc)
         return last_detail
+
+    @staticmethod
+    def catastrophe_trigger(entry_price_rs: float, sl_pct: float, tick_size: float = 0.05) -> float:
+        raw = max(tick_size * 2, entry_price_rs * (1.0 - sl_pct / 100.0))
+        return round(round(raw / tick_size) * tick_size, 2)
 
     def place_catastrophe_sl(
         self,
         *,
         symbol: str,
         qty: int,
-        entry_price_rs: float,
-        sl_pct: float,
-        tick_size: float = 0.05,
+        trigger_rs: float,
+        freeze_qty: int = DEFAULT_NIFTY_FREEZE_QTY,
+        lot_size: int = 1,
         confirm_timeout_sec: float = 2.0,
-    ) -> Optional[str]:
-        """Places a broker-side SL-LMT safety net order in LIVE mode."""
+    ) -> list[dict]:
+        """
+        Places the broker-side stop, one order per freeze-quantity slice, and returns the working
+        orders as [{"id", "qty", "trigger"}]. Raises SLPlacementError if any slice failed.
+
+        Sahi converts SL-MKT once into a limit order a small protection % below the trigger, so a fast
+        fall can jump past it and leave it unfilled; the caller must watch for that.
+        """
         from sahiapi import SahiAPI
 
-        if sl_pct <= 0:
-            return None
-        raw_trigger = max(tick_size * 2, entry_price_rs * (1.0 - sl_pct / 100.0))
-        trigger_rs = round(round(raw_trigger / tick_size) * tick_size, 2)
-        # SL-MKT (with exchange market protection) instead of SL-LMT: a limit 2% under the
-        # trigger can be jumped by a gap and leave the position unprotected.
-        res = self.api.place_order(
-            exchange_segment=SahiAPI.EXCHANGE_SEGMENT_NFO,
-            symbol=symbol,
-            txn_type=SahiAPI.TXN_TYPE_SELL,
-            qty=qty,
-            order_type=SahiAPI.ORDER_TYPE_SL_MARKET,
-            product=SahiAPI.PRODUCT_INTRADAY,
-            validity=SahiAPI.VALIDITY_DAY,
-            price=0,
-            trigger_price=int(round(trigger_rs * 100)),
-            market_protection=-1,
-        )
-        ids = res.get("order_ids", [])
-        sl_id = ids[0] if ids else None
-        if not sl_id:
-            raise RuntimeError("Catastrophe SL order returned no order id")
-        # Poll briefly: a rejection can arrive after the first status read.
-        deadline = time.time() + confirm_timeout_sec
-        while True:
-            detail = self.get_order_detail_safe(sl_id) or {}
-            status = detail.get("status", "")
-            if status in ("Rejected", "Cancelled"):
-                raise RuntimeError(
-                    f"Catastrophe SL order {sl_id} {status}: {detail.get('rejection_reason') or 'unknown'}"
+        cap = self.lot_aligned_slice(freeze_qty, lot_size)
+        placed: list[dict] = []
+        remaining = qty
+        while remaining > 0:
+            slice_qty = min(remaining, cap)
+            try:
+                res = self.api.place_order(
+                    exchange_segment=SahiAPI.EXCHANGE_SEGMENT_NFO,
+                    symbol=symbol,
+                    txn_type=SahiAPI.TXN_TYPE_SELL,
+                    qty=slice_qty,
+                    order_type=SahiAPI.ORDER_TYPE_SL_MARKET,
+                    product=SahiAPI.PRODUCT_INTRADAY,
+                    validity=SahiAPI.VALIDITY_DAY,
+                    price=0,
+                    trigger_price=int(round(trigger_rs * 100)),
+                    market_protection=-1,
                 )
-            if status and status not in ("", "Accepted", "Pending", "Validation Pending"):
-                break
-            if time.time() >= deadline:
-                break
-            time.sleep(0.4)
-        return sl_id
+            except Exception as exc:
+                raise SLPlacementError(f"placing {slice_qty} qty raised: {exc}", placed) from exc
+            ids = (res or {}).get("order_ids", [])
+            if not ids:
+                raise SLPlacementError("Catastrophe SL order returned no order id", placed)
+            # Poll briefly: a rejection can arrive after the first status read.
+            deadline = time.time() + confirm_timeout_sec
+            while True:
+                detail = self.get_order_detail_safe(ids[0]) or {}
+                status = detail.get("status", "")
+                if status in ("Rejected", "Cancelled"):
+                    raise SLPlacementError(
+                        f"order {ids[0]} {status}: {detail.get('rejection_reason') or 'unknown'}", placed
+                    )
+                if status or time.time() >= deadline:
+                    break
+                time.sleep(0.4)
+            placed.append({"id": ids[0], "qty": slice_qty, "trigger": trigger_rs})
+            remaining -= slice_qty
+        return placed
+
+    def list_open_sl_orders(self, symbol: str) -> Optional[list[dict]]:
+        """Working SELL stop orders on `symbol` in today's order book, or None when it cannot be read."""
+        if self.api is None:
+            return None
+        try:
+            rows = (self.api.get_order_list() or {}).get("orders") or []
+            return [
+                {
+                    "id": str(r["order_id"]),
+                    "qty": int(r.get("qty") or 0) - int(r.get("filled_qty") or 0),
+                    "trigger": float(r.get("trigger_price") or 0) / 100.0,
+                }
+                for r in rows
+                if r.get("symbol") == symbol and r.get("txn_type") == "S"
+                and str(r.get("order_type", "")).startswith("SL") and r.get("status") in ("Open", "OpenPartial")
+            ]
+        except Exception as exc:
+            logger.warning("get_order_list failed: %s", exc)
+            return None
 
     def cancel_order_safe(self, order_id: Optional[str]) -> None:
         if not order_id or self.api is None:

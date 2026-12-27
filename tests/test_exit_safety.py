@@ -18,6 +18,10 @@ def live_runtime(tmp: str, qty: int = 130) -> tuple[BotRuntime, MagicMock]:
     rt.strategy = EMASniperStrategy(rt.config)
     rt.running = True
     broker = MagicMock()
+    broker.list_open_sl_orders.return_value = []
+    broker.get_net_qty.return_value = qty
+    broker.get_quote_safe.return_value = {"ltp": 150.0}
+    broker.place_catastrophe_sl.side_effect = lambda **kw: [{"id": "SL2", "qty": kw["qty"], "trigger": kw["trigger_rs"]}]
     rt.broker = broker
     rt._active_contract = {"symbol": "NIFTY_25950CE", "freeze_quantity": 1755, "lot_size": 65}
     pos = rt.strategy.open_position(
@@ -25,7 +29,7 @@ def live_runtime(tmp: str, qty: int = 130) -> tuple[BotRuntime, MagicMock]:
         qty=qty, lots=qty // 65, entry_option_price=160.0, signal_candle=make_candle(1, 25900, 25930, 25895, 25925),
         quality_score=100, now_ist=NOW, broker_order_id="BUY1",
     )
-    pos.catastrophe_sl_order_id = "SL1"
+    pos.sl_orders = [{"id": "SL1", "qty": pos.qty, "trigger": 112.0}]
     pos.current_option_price = 150.0
     return rt, broker
 
@@ -130,7 +134,10 @@ class TestEntryReconciliation(unittest.TestCase):
             "lot_size": 65, "tick_size": 0.05, "freeze_quantity": 1755,
         }
         broker.get_quote_snapshot.return_value = {"ltp": 155.0, "spread_pct": 0.3, "bid": 154.9, "ask": 155.1}
-        broker.place_catastrophe_sl.return_value = "SL9"
+        broker.get_buy_margin.return_value = {"required": 10000.0, "available": 50000.0}
+        broker.place_catastrophe_sl.return_value = [{"id": "SL9", "qty": 65, "trigger": 108.5}]
+        broker.list_open_sl_orders.return_value = []
+        broker.get_quote_safe.return_value = {"ltp": 155.0}
         rt.broker = broker
         return rt, broker
 
@@ -210,7 +217,7 @@ class TestCatastropheSlPolling(unittest.TestCase):
             broker.get_order_detail_safe.return_value = {"status": "Rejected", "filled_qty": 0}
             rt._poll_catastrophe_sl(NOW, min_interval_sec=0)
             self.assertIsNotNone(rt.strategy.position)
-            self.assertIsNone(rt.strategy.position.catastrophe_sl_order_id)
+            self.assertEqual(rt.strategy.position.sl_orders, [])
             self.assertTrue(any("no broker-side SL" in e["message"] for e in rt.events))
 
 

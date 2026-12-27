@@ -313,7 +313,16 @@ def run_backtest(
             adverse = candle.low if pos.option_type == "CE" else candle.high
             favourable = candle.high if pos.option_type == "CE" else candle.low
             done = False
-            for spot in (adverse, favourable):
+            # Touch stop / R-trail: filled at the level, or at the open when the bar gapped past it. The
+            # trail level uses only earlier bars' best spot. Real fills will be worse than the level.
+            sign = 1.0 if pos.option_type == "CE" else -1.0
+            stop = strat.enforced_spot_stop()
+            if stop is not None and sign * (adverse - stop[0]) <= 0:
+                stop_spot = stop[0] if sign * (candle.open - stop[0]) > 0 else candle.open
+                strat.on_spot_price(stop_spot)
+                finalize(opt_px(stop_spot, close_ts), stop[1], close_ts, exit_spot=stop_spot)
+                done = True
+            for spot in () if done else (adverse, favourable):
                 target_reason = strat.on_spot_price(spot)
                 if target_reason and spot == favourable and pos.target_spot_level is not None:
                     finalize(opt_px(pos.target_spot_level, close_ts), target_reason, close_ts, exit_spot=pos.target_spot_level)

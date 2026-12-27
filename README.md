@@ -10,15 +10,31 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
   - Holds winners through normal intraday noise and exits only on **5m Close SL Hit**, **Opposite 22/44 Crossover Reversal**, **Max Daily Loss**, or **15:15 IST Auto Square-Off**.
 - **Optional Trailing Exits (Off by default, Toggleable on Dashboard):**
   - **EMA 22 Chasing Trail:** Exits on a 5-min close below EMA 22 (CE) or above EMA 22 (PE).
+  - **Stop on touch** (`enable_sl_on_touch`): exits as soon as spot touches the SL level.
+  - **R trail** (`enable_r_trail`): after `r_trail_start_r` (2) x the SL distance in profit, exits when price gives back `r_trail_gap_r` (2) x from its best.
+  - Both are logged on every trade even when off; `analyze_journal.py` prints what they would have made.
   - **Profit-Jump Lock TSL:** Every **₹1,000** profit jump (configurable) ratchets up a real-time locked profit floor.
 - **Risk Guardrails:** **Max Daily Loss** input before start (default **₹5,000**, auto-squares off & halts bot if breached), **Max Trades** unlimited (`0`) by default, **Position Sizing** toggle (`Fixed Lots` or `Capital Based ₹`), and auto square-off at `15:15 IST`.
 
 ## Safety behaviour (LIVE)
 - An order whose outcome is unknown (timeout, missing id) is reconciled against broker positions; if positions cannot be read, new entries halt.
+- Every BUY is recorded before it is sent. If its result is lost (timeout or crash), the bot watches the broker and adopts the position when it filled.
+- The broker catastrophe SL always covers the full open quantity: rejected or cancelled stops are replaced, large ones are split at the freeze quantity, and the position is exited if none can be placed after 3 attempts. Sahi converts SL-MKT into a limit just below the trigger, so the bot also exits when price falls past a stop without filling it.
+- If the option price stream goes silent for 15 s the bot polls quotes; LIVE exits after `option_stale_exit_sec` (60) without any price.
+- Bars that closed during a disconnect or restart are checked for a stop or reversal; missed entries are never taken late.
+- After a server restart with a LIVE trade recorded, the bot resumes managing that trade (needs `ALLOW_LIVE_TRADING=true`) and takes no new entries. LIVE never restarts by itself for new trades.
+- The bot never sells more than the broker holds. If the broker shows a net short it halts, cancels its stops and asks you to buy it back.
+- LIVE checks available funds before each BUY and refuses to start without a broker SL.
 - The exit SELL is sent only after the broker catastrophe SL (SL-MKT) is confirmed cancelled, so the bot cannot double-sell into a short.
 - Failed or partially filled exits stay pending and are retried; a max-loss halt only stops the bot once it is flat. **Stop** squares off first and refuses if the exit fails.
-- State is kept per mode and feed (`bot_state_<mode>_<feed>.json`); starting PAPER is refused while today's LIVE state has an open position. On every LIVE connect the position is reconciled with the broker.
+- State is kept per mode and feed (`bot_state_<mode>_<feed>.json`, plus a backup for LIVE); starting PAPER is refused while a LIVE trade is unfinished or its state is unreadable. On every LIVE connect the position is reconciled with the broker.
 - P&L (PAPER and LIVE) is net of itemised charges (`costs.py`; STT 0.15% on sold premium since 1 Apr 2026). PAPER buys at the ask and sells at the bid.
+
+## Settings, alerts and heartbeat
+- Dashboard settings are saved to `bot_state_settings.json` when you press Start and survive restarts. Mode, feed and credentials are never saved there. Delete the file to return to the defaults.
+- Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` to receive trades, errors, starts and stops on Telegram. Repeats of the same error are sent once per 10 minutes.
+- The bot logs in to Sahi once a day and reuses that login when it reconnects (Sahi allows 100 per key per day). `market_holidays` holds the NSE holidays to the end of 2027; add the next list each December.
+- Set `HEARTBEAT_URL` to a dead-man's-switch URL. It is pinged every minute while the bot is healthy, so the service can alert you when the server itself dies.
 
 ## Dashboard security (required before exposing it)
 - Every page, API endpoint and the websocket require HTTP Basic auth from `DASHBOARD_USER` / `DASHBOARD_PASSWORD` (12+ characters by default; `DASHBOARD_MIN_PASSWORD_LENGTH` can lower it, never below 8). Without them, only direct `127.0.0.1` requests are served; requests arriving through a reverse proxy are refused.

@@ -4,6 +4,13 @@ from dataclasses import dataclass, asdict
 from typing import Literal
 
 
+# Weekday F&O holidays from NSE circular FAOP/78112 (22 Dec 2026). Add the 2028 list when NSE publishes it.
+NSE_HOLIDAYS = (
+    "2026-12-25,2027-01-26,2027-03-10,2027-03-22,2027-03-26,2027-04-14,"
+    "2027-04-15,2027-04-19,2027-05-17,2027-06-16,2027-10-29"
+)
+
+
 @dataclass
 class BotConfig:
     # Execution mode
@@ -105,11 +112,21 @@ class BotConfig:
     # Stop-loss & trailing exits ("Let Chart Move Run" defaults: TSL Off, EMA22 Trail Off)
     sl_buffer_pts: float = 3.0         # Buffer beyond signal candle low/high
     sl_on_candle_close: bool = True    # Trigger signal-candle SL on 5-min close
+    # Exit as soon as spot touches the SL level instead of waiting for the 5-min close.
+    enable_sl_on_touch: bool = False
+    # Once the trade has moved r_trail_start_r x R in favour, exit when it gives back r_trail_gap_r x R
+    # from its best spot (R = entry-to-SL distance).
+    enable_r_trail: bool = False
+    r_trail_start_r: float = 2.0
+    r_trail_gap_r: float = 2.0
     enable_ema22_trail: bool = False   # Optional: trail exit on 5-min close beyond EMA 22
     enable_profit_jump_tsl: bool = False
     profit_jump_step_rs: float = 1000.0  # Every +₹1,000 jump updates TSL floor (when enabled)
     profit_lock_gap_rs: float = 500.0    # Distance behind jump step (when enabled)
     broker_catastrophe_sl_pct: float = 30.0  # Hard broker SL safety net in LIVE mode
+
+    # LIVE: exit when the option has had no price (stream or polled quote) for this long; 0 = never
+    option_stale_exit_sec: int = 60
 
     # Transaction costs (itemised; see costs.py). Deducted from PAPER and LIVE P&L and the daily loss check.
     brokerage_per_order_rs: float = 20.0
@@ -130,7 +147,7 @@ class BotConfig:
     square_off_ist: str = "15:15"
     use_next_expiry_after_1300: bool = True
     # NSE trading holidays, comma-separated YYYY-MM-DD (watchdog stays quiet; expiry calendar shifts)
-    market_holidays: str = ""
+    market_holidays: str = NSE_HOLIDAYS
     # Stop after this many consecutive Sahi connect failures (0 = retry forever)
     max_connect_failures: int = 10
 
@@ -189,6 +206,16 @@ class BotConfig:
             errors.append("Target R multiple must be greater than 0.")
         if self.max_spread_pct < 0:
             errors.append("Max spread % cannot be negative.")
+        if not self.sl_on_candle_close and not self.enable_sl_on_touch:
+            errors.append("Turn on at least one stop: sl_on_candle_close or enable_sl_on_touch.")
+        if not (0 <= self.broker_catastrophe_sl_pct < 100):
+            errors.append("Broker catastrophe SL % must be from 0 to below 100.")
+        if self.mode == "LIVE" and self.broker_catastrophe_sl_pct <= 0:
+            errors.append("LIVE mode requires a broker catastrophe SL (broker_catastrophe_sl_pct > 0).")
+        if self.option_stale_exit_sec < 0:
+            errors.append("option_stale_exit_sec cannot be negative.")
+        if self.r_trail_start_r <= 0 or self.r_trail_gap_r <= 0:
+            errors.append("R-trail start and gap must be greater than 0.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:
             errors.append("Profit jump step must be at least ₹100.")
         if self.enable_profit_jump_tsl and self.profit_lock_gap_rs < 0:

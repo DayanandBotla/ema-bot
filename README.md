@@ -30,6 +30,13 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
 - State is kept per mode and feed (`bot_state_<mode>_<feed>.json`, plus a backup for LIVE); starting PAPER is refused while a LIVE trade is unfinished or its state is unreadable. On every LIVE connect the position is reconciled with the broker.
 - P&L (PAPER and LIVE) is net of itemised charges (`costs.py`; STT 0.15% on sold premium since 1 Apr 2026). PAPER buys at the ask and sells at the bid.
 
+## Second paper version (`profiles/v2_trend_atr.json`)
+- **15-minute trend** (`enable_htf_trend_filter`): CE only when the last closed 15-minute candle is above its EMA 20 and that EMA is rising versus 2 candles earlier; PE mirrored. In this profile it replaces the EMA 44 slope and anti-chop filters.
+- **ATR stop** (`enable_atr_stop`): initial stop at entry -/+ 1.5 x ATR(14), checked on the 5-min close, with a 3R trail.
+- Both are off by default. `htf_trend` is logged in shadow mode on every crossover.
+- Run it as a separate instance: copy the profile to `bot_state_settings.json` in its own `EMA_BOT_STATE_DIR`, and set its own `EMA_BOT_JOURNAL_DIR` and `PORT`.
+- Backtest 16 Aug 2024 to 24 Dec 2026 (modelled option prices, 1 lot): 121 trades, profit factor 1.46, against 134 trades and 1.37 with the defaults. The difference is not statistically significant.
+
 ## Settings, alerts and heartbeat
 - Dashboard settings are saved to `bot_state_settings.json` when you press Start and survive restarts. Mode, feed and credentials are never saved there. Delete the file to return to the defaults.
 - Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` to receive trades, errors, starts and stops on Telegram. Repeats of the same error are sent once per 10 minutes.

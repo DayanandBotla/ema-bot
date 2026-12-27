@@ -617,7 +617,7 @@ class BotRuntime:
 
                 if broker.nifty_instrument_id is None:
                     raise RuntimeError("NIFTY 50 instrument id not resolved from the scrip master.")
-                warmup = broker.fetch_historical_candles(broker.nifty_instrument_id, days=5)
+                warmup = broker.fetch_historical_candles(broker.nifty_instrument_id, days=self.config.warmup_days)
                 missed: list = []
                 with self._lock:
                     if warmup:

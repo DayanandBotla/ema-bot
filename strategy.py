@@ -594,6 +594,7 @@ class EMASniperStrategy:
             checks=checks,
             reason=reason,
             features=features,
+            sl_level=self._atr_sl(direction, candle) if passed and self.config.enable_atr_stop else None,
         )
 
     def _score_bar(self, candle: Candle, direction: str, c22: float, c44: float, p22: float) -> dict:
@@ -733,6 +734,35 @@ class EMASniperStrategy:
             "ema44_ok": ema44_ok, "shadow_block": shadow_block, "atr_val": atr_val,
         }
 
+    def _atr_sl(self, direction: str, candle: Candle) -> Optional[float]:
+        """Stop at the entry close -/+ atr_stop_mult x ATR (None without ATR: the signal-candle stop is used)."""
+        window = self.candles[-max(120, self.config.atr_period * 4) :]
+        atr = compute_atr_series(window, self.config.atr_period, self.config.session_aware_atr)[-1]
+        if not atr:
+            return None
+        gap = self.config.atr_stop_mult * atr
+        return candle.close - gap if direction == "CE" else candle.close + gap
+
+    def _htf_trend(self) -> Optional[tuple[float, float, float]]:
+        """(close, EMA, EMA htf_slope_lookback candles earlier) at the last closed higher-timeframe candle."""
+        cfg = self.config
+        step = cfg.htf_minutes * 60_000
+        closes: list[float] = []
+        bucket = None
+        for c in self.candles:  # IST session candles (09:15 on) line up with epoch multiples of 5/15 minutes
+            b = (c.timestamp_ms + 19_800_000) // step
+            if b != bucket:
+                closes.append(c.close)
+                bucket = b
+            closes[-1] = c.close
+        if self.candles and (self.candles[-1].timestamp_ms + 19_800_000 + cfg.timeframe_min * 60_000) % step:
+            closes.pop()  # the newest candle is still forming
+        ema = compute_ema_series(closes, cfg.htf_ema)
+        lb = cfg.htf_slope_lookback
+        if len(ema) <= lb or ema[-1] is None or ema[-1 - lb] is None:
+            return None
+        return closes[-1], ema[-1], ema[-1 - lb]
+
     def _bar_close_dt(self, candle: Candle) -> datetime:
         return datetime.fromtimestamp((candle.timestamp_ms + self.config.timeframe_min * 60_000) / 1000, tz=IST)
 
@@ -799,6 +829,13 @@ class EMASniperStrategy:
         add("no_chase", "No-chase cap (close vs EMA22, ATR)", cfg.enable_no_chase_cap,
             chase is not None and chase > cfg.max_chase_atr,
             f"close-EMA22 = {chase:+.2f} ATR (max {cfg.max_chase_atr:.2f})" if chase is not None else "ATR unavailable")
+
+        # Higher-timeframe trend. Without enough history the filter blocks: the trend is unknown.
+        htf = self._htf_trend()
+        htf_ok = htf is not None and sign * (htf[0] - htf[1]) > 0 and sign * (htf[1] - htf[2]) > 0
+        add("htf_trend", f"{cfg.htf_minutes}m Trend", cfg.enable_htf_trend_filter, not htf_ok,
+            f"{cfg.htf_minutes}m close {htf[0]:.1f}, EMA{cfg.htf_ema} {htf[1]:.1f}, "
+            f"{cfg.htf_slope_lookback} candles earlier {htf[2]:.1f}" if htf else "not enough history")
 
         # F2. Prior run: the move in the trade direction over the last N bars, before this cross
         n = max(1, int(cfg.prior_run_bars))

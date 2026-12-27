@@ -1,0 +1,11 @@
+{
+  "enable_htf_trend_filter": true,
+  "require_ema44_slope": false,
+  "max_recent_crosses": 1000000,
+  "enable_atr_stop": true,
+  "atr_stop_mult": 1.5,
+  "enable_r_trail": true,
+  "r_trail_start_r": 3.0,
+  "r_trail_gap_r": 3.0,
+  "warmup_days": 30
+}

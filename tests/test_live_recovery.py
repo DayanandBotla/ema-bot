@@ -111,6 +111,7 @@ class TestUnknownBuy(Base):
         self.broker.get_quote_snapshot.return_value = {"ltp": 155.0, "spread_pct": 0.3, "bid": 154.9, "ask": 155.1}
         self.broker.place_market_order.return_value = UNKNOWN_BUY
         self.broker.get_net_avg_price.return_value = 156.0
+        self.broker.get_buy_margin.return_value = None
 
     def _buy(self, net):
         self.broker.get_net_qty.return_value = net

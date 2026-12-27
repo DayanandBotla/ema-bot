@@ -19,6 +19,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from alerts import Alerter, run_heartbeat
 from config import BotConfig
 from costs import rates_from_config, round_trip_charges
 from journal import Journal
@@ -126,6 +127,7 @@ class BotRuntime:
         self.last_spot = 0.0
         self.last_tick_time = "--:--:--"
         self.events: deque[dict] = deque(maxlen=150)
+        self.alerter = Alerter.from_env()
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -335,6 +337,20 @@ class BotRuntime:
         with self._lock:
             self.events.appendleft({"time": t, "level": level, "message": message})
         logger.info("[%s] %s", level, message)
+        # Simulator events are not worth waking anyone for.
+        if self.config.feed_source == "SAHI" and (level in ("ERROR", "TRADE") or message.startswith("Bot st")):
+            mark = {"ERROR": "🔴", "TRADE": "💹"}.get(level, "ℹ️")
+            self.alerter.notify(f"{mark} EMA bot [{self.config.mode}] {t}\n{message}", dedupe=level == "ERROR")
+
+    def healthy(self) -> bool:
+        """For the heartbeat: running, and receiving ticks while the market is open."""
+        if not self.running:
+            return False
+        now_ist = datetime.now(IST)
+        if (now_ist.weekday() >= 5 or now_ist.strftime("%Y-%m-%d") in self.config.holiday_set()
+                or not "09:20" <= now_ist.strftime("%H:%M") < "15:30"):
+            return True
+        return self.config.feed_source != "SAHI" or time.monotonic() - self._last_tick_monotonic < 120.0
 
     def update_config(self, payload: dict[str, Any]) -> BotConfig:
         """Validates a copy with coerced types and swaps it in only if valid (never half-applied)."""
@@ -1199,6 +1215,14 @@ class BotRuntime:
             fill_source = "PAPER_ASK" if ask else "PAPER_LTP+slippage"
 
             if is_live:
+                margin = broker.get_buy_margin(contract["symbol"], qty)
+                if margin is None:
+                    self.log_event("WARN", "Funds check unavailable; the broker will reject the BUY if funds are short.", now_ist)
+                elif margin["required"] > margin["available"]:
+                    self.log_event(
+                        "ERROR", f"Signal skipped ({contract['symbol']}): needs ₹{margin['required']:,.0f}, "
+                        f"available ₹{margin['available']:,.0f}.", now_ist)
+                    return
                 with self._lock:
                     self._pending_entry = {
                         "symbol": contract["symbol"], "contract": contract, "option_type": option_type,
@@ -1661,9 +1685,16 @@ async def lifespan(_app: FastAPI):
         runtime.resume_or_autostart(auto_start)
     except Exception as exc:
         runtime.log_event("ERROR", f"Auto-start in PAPER mode failed: {exc}")
+    heartbeat_stop = threading.Event()
+    heartbeat_url = os.getenv("HEARTBEAT_URL", "").strip()
+    if heartbeat_url:
+        threading.Thread(
+            target=run_heartbeat, args=(heartbeat_url, runtime.healthy, heartbeat_stop), daemon=True, name="heartbeat"
+        ).start()
     try:
         yield
     finally:
+        heartbeat_stop.set()
         if runtime.running:
             runtime.stop("Server shutdown", server_shutdown=True)
 

@@ -83,6 +83,7 @@ class TestExecutionAndState(unittest.TestCase):
                 "order_ids": ["BUY777"], "filled_qty": 65, "avg_price": 156.0, "rejections": [], "partial_fill": False,
             }
             broker.place_catastrophe_sl.side_effect = RuntimeError("SL rejected")
+            broker.get_buy_margin.return_value = None
             broker.list_open_sl_orders.return_value = []
             broker.get_quote_safe.return_value = {"ltp": 155.0}
             rt.broker = broker

@@ -134,6 +134,7 @@ class TestEntryReconciliation(unittest.TestCase):
             "lot_size": 65, "tick_size": 0.05, "freeze_quantity": 1755,
         }
         broker.get_quote_snapshot.return_value = {"ltp": 155.0, "spread_pct": 0.3, "bid": 154.9, "ask": 155.1}
+        broker.get_buy_margin.return_value = {"required": 10000.0, "available": 50000.0}
         broker.place_catastrophe_sl.return_value = [{"id": "SL9", "qty": 65, "trigger": 108.5}]
         broker.list_open_sl_orders.return_value = []
         broker.get_quote_safe.return_value = {"ltp": 155.0}

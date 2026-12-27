@@ -361,6 +361,21 @@ class SahiBrokerAdapter:
                 return None
         return net
 
+    def get_buy_margin(self, symbol: str, qty: int) -> Optional[dict]:
+        """{"required", "available"} in rupees for a market BUY, or None when it cannot be read."""
+        from sahiapi import SahiAPI
+
+        try:
+            res = self.api.get_order_margin(
+                exchange_segment=SahiAPI.EXCHANGE_SEGMENT_NFO, symbol=symbol, txn_type=SahiAPI.TXN_TYPE_BUY, qty=qty,
+                order_type=SahiAPI.ORDER_TYPE_MARKET, product=SahiAPI.PRODUCT_INTRADAY,
+                validity=SahiAPI.VALIDITY_DAY, price=0,
+            )
+            return {"required": float(res["required_margin"]) / 100.0, "available": float(res["available_margin"]) / 100.0}
+        except Exception as exc:
+            logger.warning("Margin check for %s failed: %s", symbol, exc)
+            return None
+
     def get_net_avg_price(self, symbol: str) -> Optional[float]:
         """Average price (rupees) of the broker's net position in `symbol`, or None when unavailable."""
         for row in self.get_positions_safe():

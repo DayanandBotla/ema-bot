@@ -118,6 +118,9 @@ class BotConfig:
     profit_lock_gap_rs: float = 500.0    # Distance behind jump step (when enabled)
     broker_catastrophe_sl_pct: float = 30.0  # Hard broker SL safety net in LIVE mode
 
+    # LIVE: exit when the option has had no price (stream or polled quote) for this long; 0 = never
+    option_stale_exit_sec: int = 60
+
     # Transaction costs (itemised; see costs.py). Deducted from PAPER and LIVE P&L and the daily loss check.
     brokerage_per_order_rs: float = 20.0
     stt_sell_pct: float = 0.15
@@ -202,6 +205,8 @@ class BotConfig:
             errors.append("Broker catastrophe SL % must be from 0 to below 100.")
         if self.mode == "LIVE" and self.broker_catastrophe_sl_pct <= 0:
             errors.append("LIVE mode requires a broker catastrophe SL (broker_catastrophe_sl_pct > 0).")
+        if self.option_stale_exit_sec < 0:
+            errors.append("option_stale_exit_sec cannot be negative.")
         if self.r_trail_start_r <= 0 or self.r_trail_gap_r <= 0:
             errors.append("R-trail start and gap must be greater than 0.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:

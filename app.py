@@ -125,6 +125,8 @@ class BotRuntime:
         self._last_sl_poll = 0.0
         self._sl_failures = 0
         self._sl_next_try = 0.0
+        self._last_option_price_mono = 0.0
+        self._option_feed_silent = False
         self._entry_features: dict = {}
         self._session_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
         self._state_path = state_path or (Path(os.getenv("EMA_BOT_STATE_DIR") or BASE_DIR) / "bot_state.json")
@@ -316,6 +318,8 @@ class BotRuntime:
             self._stop_event.clear()
             self._order_in_flight = False
             self._last_tick_monotonic = time.monotonic()
+            self._last_option_price_mono = time.monotonic()
+            self._option_feed_silent = False
             self.running = True
             self.status_text = f"RUNNING ({self.config.mode} / {self.config.feed_source})"
 
@@ -425,6 +429,7 @@ class BotRuntime:
                     elif hhmm >= self.config.square_off_ist and not self._order_in_flight:
                         # Clock-driven square-off: does not depend on a spot tick arriving.
                         self._execute_exit(f"Auto Square-Off ({self.config.square_off_ist} IST, watchdog)", now_ist)
+            self._check_option_price_age(now_ist)
             self._poll_catastrophe_sl(now_ist)
             self._ensure_broker_sl(now_ist)
             if elapsed > 20.0 and broker is not None:
@@ -490,6 +495,7 @@ class BotRuntime:
                     if iid == broker.nifty_instrument_id:
                         self._handle_spot_tick(ltp, ts_ms, now_ist)
                     elif self.strategy.position and iid == self.strategy.position.instrument_id:
+                        self._option_feed_silent = False
                         self._handle_option_tick(ltp, now_ist)
 
                 sub_ids = [broker.nifty_instrument_id]
@@ -740,8 +746,40 @@ class BotRuntime:
                 why_not = latest["message"] if latest is not None and latest is not marker else "entry not completed"
                 self._journal_decision(decision, closed, now_ist, f"SKIPPED: {why_not}")
 
+    def _check_option_price_age(self, now_ist: datetime, silent_after_sec: float = 15.0) -> None:
+        """
+        The option stream can die while spot ticks keep arriving, which would freeze P&L and disable the
+        max-loss check and trailing stops. Polls quotes while it is silent; LIVE exits when those fail too.
+        """
+        with self._lock:
+            pos = self.strategy.position
+            broker = self.broker
+            if self.config.feed_source != "SAHI" or pos is None or broker is None:
+                return
+            age = time.monotonic() - self._last_option_price_mono
+            if age < silent_after_sec and not self._option_feed_silent:
+                return
+            first = not self._option_feed_silent
+            self._option_feed_silent = True
+        if first:
+            self.log_event("ERROR", f"No live price for {pos.symbol} for {age:.0f}s; polling quotes instead.", now_ist)
+            try:
+                broker.subscribe_extra([pos.instrument_id])
+            except Exception as exc:
+                self.log_event("WARN", f"Resubscribing {pos.symbol} failed: {exc}", now_ist)
+        ltp = (broker.get_quote_safe(pos.instrument_id) or {}).get("ltp")
+        if ltp:
+            if self.strategy.position is pos:
+                self._handle_option_tick(float(ltp), now_ist)
+            return
+        limit = self.config.option_stale_exit_sec
+        if self.config.mode == "LIVE" and 0 < limit <= age and not self._pending_exit_reason:
+            self._request_exit(f"No option price for {age:.0f}s", now_ist)
+            self._stop_if_halted_and_flat()
+
     def _handle_option_tick(self, option_price: float, now_ist: datetime) -> None:
         with self._lock:
+            self._last_option_price_mono = time.monotonic()
             pos = self.strategy.position
             floor_before = pos.locked_profit_rs if pos else None
             exit_reason = self.strategy.on_option_tick(option_price)
@@ -1140,6 +1178,8 @@ class BotRuntime:
         order_id: Optional[str] = None,
     ) -> None:
         """Records quotes vs fill (for slippage measurement) and the estimated round-trip cost."""
+        self._last_option_price_mono = time.monotonic()
+        self._option_feed_silent = False
         ltp = quote.get("ltp")
         pos.context.update(self._entry_features)
         pos.context.update({

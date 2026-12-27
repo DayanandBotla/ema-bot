@@ -37,6 +37,16 @@ logger = logging.getLogger("sahi_sniper.app")
 BASE_DIR = Path(__file__).resolve().parent
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    """Replaces `path` only once the new content is safely on disk."""
+    tmp_path = path.with_suffix(".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp_path.replace(path)
+
+
 def _coerce_like(current: Any, value: Any) -> Any:
     """Coerces a JSON value to the type of the existing config field."""
     if isinstance(current, bool):
@@ -62,6 +72,11 @@ def _coerce_like(current: Any, value: Any) -> Any:
             raise ValueError("expected text")
         return value
     return value
+
+
+# Never written to the settings file: credentials come from .env, and mode/feed are chosen per start
+# so that a restart can never switch real-money trading on by itself.
+UNSAVED_SETTINGS = ("mode", "feed_source", "sahi_key_id", "sahi_secret", "sahi_totp_secret")
 
 
 class ExitDeferred(RuntimeError):
@@ -110,8 +125,43 @@ class BotRuntime:
         self._last_sl_poll = 0.0
         self._entry_features: dict = {}
         self._session_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
-        self._state_path = state_path or (BASE_DIR / "bot_state.json")
+        self._state_path = state_path or (Path(os.getenv("EMA_BOT_STATE_DIR") or BASE_DIR) / "bot_state.json")
+        self._load_settings()
         self._load_persisted_state()
+
+    def _settings_file(self) -> Path:
+        return self._state_path.with_name(f"{self._state_path.stem}_settings.json")
+
+    def _load_settings(self) -> None:
+        """Applies the dashboard settings saved by update_config; an invalid file falls back to defaults."""
+        path = self._settings_file()
+        if not path.exists():
+            return
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            candidate = dataclasses.replace(self.config)
+            for key, value in saved.items():
+                if key not in UNSAVED_SETTINGS and hasattr(candidate, key):
+                    setattr(candidate, key, _coerce_like(getattr(candidate, key), value))
+            errors = candidate.validate()
+            if errors:
+                raise ValueError(" | ".join(errors))
+        except Exception as exc:
+            self.log_event("ERROR", f"Saved settings in {path.name} not applied, using defaults: {exc}")
+            return
+        self.config = candidate
+        self.strategy.config = candidate
+        if saved:
+            self.log_event("INFO", "Loaded saved settings: " + ", ".join(f"{k}={v}" for k, v in saved.items()))
+
+    def _save_settings(self) -> None:
+        """Stores only values that differ from the defaults, so later default changes still take effect."""
+        defaults = asdict(BotConfig())
+        changed = {k: v for k, v in asdict(self.config).items() if k not in UNSAVED_SETTINGS and v != defaults[k]}
+        try:
+            _write_atomic(self._settings_file(), json.dumps(changed, indent=2))
+        except Exception as exc:
+            self.log_event("ERROR", f"Settings apply until the next restart only; saving failed: {exc}")
 
     def _save_state(self) -> None:
         try:
@@ -132,9 +182,7 @@ class BotRuntime:
                     "closed_trades": [asdict(t) for t in self.strategy.closed_trades],
                 }
             path = self._state_file()
-            tmp_path = path.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            tmp_path.replace(path)
+            _write_atomic(path, json.dumps(payload, indent=2))
         except Exception as exc:
             self.log_event("ERROR", f"Failed to persist state to {self._state_file()}: {exc}")
 
@@ -238,6 +286,7 @@ class BotRuntime:
                 raise ValueError(" | ".join(errors))
             self.config = candidate
             self.strategy.config = self.config
+            self._save_settings()
             return self.config
 
     def start(self) -> None:
@@ -675,7 +724,11 @@ class BotRuntime:
 
     def _handle_option_tick(self, option_price: float, now_ist: datetime) -> None:
         with self._lock:
+            pos = self.strategy.position
+            floor_before = pos.locked_profit_rs if pos else None
             exit_reason = self.strategy.on_option_tick(option_price)
+            if pos is not None and pos.locked_profit_rs != floor_before:
+                self._save_state()  # the locked profit floor must survive a crash
             if exit_reason and not self._order_in_flight and not self._pending_exit_reason:
                 self._execute_exit(exit_reason, now_ist)
                 self._stop_if_halted_and_flat()

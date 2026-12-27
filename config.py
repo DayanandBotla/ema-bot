@@ -105,6 +105,13 @@ class BotConfig:
     # Stop-loss & trailing exits ("Let Chart Move Run" defaults: TSL Off, EMA22 Trail Off)
     sl_buffer_pts: float = 3.0         # Buffer beyond signal candle low/high
     sl_on_candle_close: bool = True    # Trigger signal-candle SL on 5-min close
+    # Exit as soon as spot touches the SL level instead of waiting for the 5-min close.
+    enable_sl_on_touch: bool = False
+    # Once the trade has moved r_trail_start_r x R in favour, exit when it gives back r_trail_gap_r x R
+    # from its best spot (R = entry-to-SL distance).
+    enable_r_trail: bool = False
+    r_trail_start_r: float = 2.0
+    r_trail_gap_r: float = 2.0
     enable_ema22_trail: bool = False   # Optional: trail exit on 5-min close beyond EMA 22
     enable_profit_jump_tsl: bool = False
     profit_jump_step_rs: float = 1000.0  # Every +₹1,000 jump updates TSL floor (when enabled)
@@ -189,6 +196,14 @@ class BotConfig:
             errors.append("Target R multiple must be greater than 0.")
         if self.max_spread_pct < 0:
             errors.append("Max spread % cannot be negative.")
+        if not self.sl_on_candle_close and not self.enable_sl_on_touch:
+            errors.append("Turn on at least one stop: sl_on_candle_close or enable_sl_on_touch.")
+        if not (0 <= self.broker_catastrophe_sl_pct < 100):
+            errors.append("Broker catastrophe SL % must be from 0 to below 100.")
+        if self.mode == "LIVE" and self.broker_catastrophe_sl_pct <= 0:
+            errors.append("LIVE mode requires a broker catastrophe SL (broker_catastrophe_sl_pct > 0).")
+        if self.r_trail_start_r <= 0 or self.r_trail_gap_r <= 0:
+            errors.append("R-trail start and gap must be greater than 0.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:
             errors.append("Profit jump step must be at least ₹100.")
         if self.enable_profit_jump_tsl and self.profit_lock_gap_rs < 0:

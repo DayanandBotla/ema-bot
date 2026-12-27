@@ -1,0 +1,6 @@
+{
+  "enable_htf_trend_filter": true,
+  "htf_ema": 50,
+  "htf_slope_lookback": 3,
+  "warmup_days": 30
+}

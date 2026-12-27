@@ -44,6 +44,11 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
 
   The modelled row uses the option-pricing fix in PR 5. Without that fix `backtest.py` prints profits that are too high.
 
+## Third paper version, Test A (`profiles/v3_trend_ema50.json`)
+- All default rules, plus one filter: CE only when the last closed 15-minute candle is above its EMA 50 and that EMA is rising versus 3 candles earlier; PE mirrored.
+- Runs as its own instance, like the second version.
+- Backtest 16 Aug 2024 to 24 Dec 2026 with corrected option prices, 1 lot: 45 trades, profit factor 1.67, net Rs 28,169. Without the best five trades it loses Rs 12,093, so it is not proven.
+
 ## Settings, alerts and heartbeat
 - Dashboard settings are saved to `bot_state_settings.json` when you press Start and survive restarts. Mode, feed and credentials are never saved there. Delete the file to return to the defaults.
 - Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` to receive trades, errors, starts and stops on Telegram. Repeats of the same error are sent once per 10 minutes.

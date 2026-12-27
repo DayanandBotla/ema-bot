@@ -94,6 +94,18 @@ def fmt_pts(rep: dict) -> str:
 
 # ---------------------------------------------------------------- 1. shadow filters on trades
 
+def report_shadow_exits(trades: list[dict]) -> None:
+    """What each optional exit would have made on the same trades (P&L at the last option price when it fired)."""
+    logged = [t for t in trades if "shadow_exits" in (t.get("context") or {})]
+    if not logged:
+        return
+    print(f"\nOptional exits on {len(logged)} trades: actual net {sum(t['pnl_rs'] for t in logged):,.0f}")
+    for name in ("sl_touch", "r_trail"):
+        fired = [t for t in logged if name in t["context"]["shadow_exits"]]
+        net = sum(t["context"]["shadow_exits"][name]["pnl_rs"] if t in fired else t["pnl_rs"] for t in logged)
+        print(f"  {name:9s} fired on {len(fired)}, net would be {net:,.0f}")
+
+
 def report_trades(trades: list[dict]) -> None:
     print(f"Trades: {len(trades)}")
     print("ALL      ", fmt(summarize(trades)))
@@ -119,6 +131,8 @@ def report_trades(trades: list[dict]) -> None:
         print("  blocked ", fmt(summarize(blocked)))
         if share > 50:
             print("  REJECT: removes more than half the trades.")
+
+    report_shadow_exits(trades)
 
     ent = [t["context"]["entry_slippage_vs_ltp"] for t in trades
            if (t.get("context") or {}).get("entry_slippage_vs_ltp") is not None]

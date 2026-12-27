@@ -281,6 +281,14 @@
       <div class="card">
         <h3>Trailing Exit &amp; Profit-Jump TSL</h3>
         <div class="toggle-row">
+          <span>Stop on Touch (not only 5m close)</span>
+          <input id="enable_sl_on_touch" type="checkbox" onchange="syncPreview()" />
+        </div>
+        <div class="toggle-row">
+          <span>R Trail (2R behind best, after 2R)</span>
+          <input id="enable_r_trail" type="checkbox" onchange="syncPreview()" />
+        </div>
+        <div class="toggle-row">
           <span>EMA 22 Chasing Exit (5m Close)</span>
           <input id="enable_ema22_trail" type="checkbox" onchange="syncPreview()" />
         </div>
@@ -474,6 +482,10 @@
       } else {
         el.textContent = `TSL Ladder: +₹${step} → Lock ₹${step - gap} | +₹${step*2} → Lock ₹${step*2 - gap} | +₹${step*3} → Lock ₹${step*3 - gap}`;
       }
+      const extra = [];
+      if (document.getElementById("enable_sl_on_touch").checked) extra.push("stop on touch");
+      if (document.getElementById("enable_r_trail").checked) extra.push("R trail");
+      if (extra.length) el.textContent += ` Also on: ${extra.join(", ")}.`;
       const mode = document.getElementById("mode").value;
       const b = document.getElementById("modeBadge");
       b.textContent = mode + " MODE";
@@ -490,6 +502,8 @@
         lots: Number(document.getElementById("lots").value),
         capital_rs: Number(document.getElementById("capital_rs").value),
         risk_per_trade_rs: Number(document.getElementById("risk_per_trade_rs").value),
+        enable_sl_on_touch: document.getElementById("enable_sl_on_touch").checked,
+        enable_r_trail: document.getElementById("enable_r_trail").checked,
         enable_ema22_trail: document.getElementById("enable_ema22_trail").checked,
         enable_profit_jump_tsl: document.getElementById("enable_profit_jump_tsl").checked,
         profit_jump_step_rs: Number(document.getElementById("profit_jump_step_rs").value),

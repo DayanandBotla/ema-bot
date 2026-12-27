@@ -657,7 +657,10 @@ class BotRuntime:
                 return
 
             if self.strategy.position is not None:
+                shadow_before = len(self.strategy.position.shadow_exits)
                 target_reason = self.strategy.on_spot_price(spot)
+                if len(self.strategy.position.shadow_exits) != shadow_before:
+                    self._save_state()
                 if target_reason and not self._order_in_flight and not self._pending_exit_reason:
                     self._execute_exit(target_reason, now_ist)
 
@@ -1074,6 +1077,7 @@ class BotRuntime:
             "target_touched": pos.target_touched,
             "mfe_spot_pts": round(pos.mfe_spot_pts, 2),
             "mae_spot_pts": round(pos.mae_spot_pts, 2),
+            "shadow_exits": dict(pos.shadow_exits),
         })
         pos.est_cost_rs = 0.0  # replaced by the actual charges below
         self._last_closed_context = dict(pos.context)

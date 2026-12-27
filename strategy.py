@@ -170,6 +170,8 @@ class ActivePosition:
     target_touched: bool = False
     mfe_spot_pts: float = 0.0
     mae_spot_pts: float = 0.0
+    # First time each optional spot exit (touch stop, R-trail) would have fired, whether enabled or not
+    shadow_exits: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.original_qty:
@@ -1017,7 +1019,8 @@ class EMASniperStrategy:
     def on_spot_price(self, spot: float) -> Optional[str]:
         """
         Tracks max favourable/adverse spot excursion (for SL/target analysis) and checks the
-        optional R-multiple target. Returns an exit reason only when enable_r_target is on.
+        optional R-multiple target, touch stop and R-trail. Every trigger is recorded in
+        `shadow_exits`; an exit reason is returned only for a rule that is switched on.
         """
         pos = self.position
         if pos is None:
@@ -1030,7 +1033,39 @@ class EMASniperStrategy:
             pos.target_touched = True
             if self.config.enable_r_target:
                 return f"R-Target Hit ({self.config.target_r_mult:g}R, spot {spot:.1f} vs target {pos.target_spot_level:.1f})"
-        return None
+        reason: Optional[str] = None
+        for name, (enabled, level, label) in self.spot_exit_levels().items():
+            if sign * (spot - level) > 0:
+                continue
+            if name not in pos.shadow_exits:
+                pos.shadow_exits[name] = {
+                    "level": round(level, 2), "spot": round(spot, 2),
+                    "option_price": round(pos.current_option_price, 2), "pnl_rs": round(pos.unrealized_pnl_rs, 2),
+                }
+            if enabled and reason is None:
+                reason = f"{label} (spot {spot:.1f} vs {level:.1f})"
+        return reason
+
+    def spot_exit_levels(self) -> dict[str, tuple[bool, float, str]]:
+        """Armed spot exits for the open position: name -> (enabled, spot level, label)."""
+        pos = self.position
+        if pos is None:
+            return {}
+        cfg = self.config
+        sign = 1.0 if pos.option_type == "CE" else -1.0
+        risk = abs(pos.entry_spot - pos.sl_spot_level)
+        out = {"sl_touch": (cfg.enable_sl_on_touch, pos.sl_spot_level, "SL Touched")}
+        if risk > 0 and pos.mfe_spot_pts >= cfg.r_trail_start_r * risk:
+            level = pos.entry_spot + sign * (pos.mfe_spot_pts - cfg.r_trail_gap_r * risk)
+            out["r_trail"] = (cfg.enable_r_trail, level, f"{cfg.r_trail_gap_r:g}R Trail Hit")
+        return out
+
+    def enforced_spot_stop(self) -> Optional[tuple[float, str]]:
+        """The switched-on spot exit nearest to price, as (level, label); None when none is armed."""
+        levels = [(level, label) for enabled, level, label in self.spot_exit_levels().values() if enabled]
+        if self.position is None or not levels:
+            return None
+        return max(levels) if self.position.option_type == "CE" else min(levels)
 
     def on_option_tick(self, option_price: float) -> Optional[str]:
         """

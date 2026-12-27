@@ -24,7 +24,9 @@ from config import BotConfig
 from costs import rates_from_config, round_trip_charges
 from journal import Journal
 from security import DashboardAuthMiddleware, check_bind_allowed
-from sahi_client import DEFAULT_NIFTY_FREEZE_QTY, TERMINAL_STATUSES, MarketSimulator, SahiBrokerAdapter, SLPlacementError
+from sahi_client import (
+    DEFAULT_NIFTY_FREEZE_QTY, TERMINAL_STATUSES, MarketSimulator, SahiBrokerAdapter, SLPlacementError, is_network_error,
+)
 from strategy import ActivePosition, Candle, CandleAggregator, ClosedTrade, EMASniperStrategy, IST
 
 load_dotenv()
@@ -101,6 +103,12 @@ class ExitDeferred(RuntimeError):
     """The exit could not be completed safely now; it stays pending and is retried."""
 
 
+# Seconds without a tick before a forced reconnect; doubles after each one until a tick arrives.
+STALE_FIRST_SEC = 20.0
+STALE_MAX_SEC = 300.0
+STALE_MAX_HOLDING_SEC = 60.0
+
+
 class BotRuntime:
     def __init__(self, state_path: Optional[Path] = None) -> None:
         key_id = os.getenv("SAHI_KEY_ID", "").strip()
@@ -135,7 +143,10 @@ class BotRuntime:
         self._watchdog_thread: Optional[threading.Thread] = None
         self._active_contract: Optional[dict] = None
         self._order_in_flight = False
-        self._last_tick_monotonic = 0.0
+        self._last_tick_monotonic = 0.0  # last tick, or the last (re)connect if later
+        self._last_real_tick = 0.0
+        self._stale_after = STALE_FIRST_SEC
+        self._silence_alerted = False
         self._pending_exit_reason: Optional[str] = None
         self._pending_exit_attempts = 0
         self._pending_exit_next_try = 0.0
@@ -350,7 +361,7 @@ class BotRuntime:
         if (now_ist.weekday() >= 5 or now_ist.strftime("%Y-%m-%d") in self.config.holiday_set()
                 or not "09:20" <= now_ist.strftime("%H:%M") < "15:30"):
             return True
-        return self.config.feed_source != "SAHI" or time.monotonic() - self._last_tick_monotonic < 120.0
+        return self.config.feed_source != "SAHI" or time.monotonic() - self._last_real_tick < 120.0
 
     def update_config(self, payload: dict[str, Any]) -> BotConfig:
         """Validates a copy with coerced types and swaps it in only if valid (never half-applied)."""
@@ -430,7 +441,9 @@ class BotRuntime:
             self.aggregator = CandleAggregator(self.config.timeframe_min)
             self._stop_event.clear()
             self._order_in_flight = False
-            self._last_tick_monotonic = time.monotonic()
+            self._last_tick_monotonic = self._last_real_tick = time.monotonic()
+            self._stale_after = STALE_FIRST_SEC
+            self._silence_alerted = False
             self._last_option_price_mono = time.monotonic()
             self._option_feed_silent = False
             self.running = True
@@ -559,7 +572,14 @@ class BotRuntime:
             self._poll_catastrophe_sl(now_ist)
             self._audit_position(now_ist)
             self._ensure_broker_sl(now_ist)
-            if elapsed > 20.0 and broker is not None:
+            longest_wait = STALE_MAX_HOLDING_SEC if has_pos else STALE_MAX_SEC
+            if elapsed > min(self._stale_after, longest_wait) and broker is not None:
+                silent = time.monotonic() - self._last_real_tick
+                # Wait longer each time, because a dead feed is rarely fixed by reconnecting faster.
+                self._stale_after = min(self._stale_after * 2, longest_wait)
+                if silent > 120.0 and not self._silence_alerted:
+                    self._silence_alerted = True
+                    self.log_event("ERROR", f"No NIFTY prices from Sahi for {silent:.0f}s; still reconnecting.", now_ist)
                 self.log_event(
                     "WARN",
                     f"Feed stale ({elapsed:.0f}s without ticks{' while holding position' if has_pos else ''}); forcing reconnect.",
@@ -578,14 +598,16 @@ class BotRuntime:
                     self.aggregator.mark_gap()
                 try:
                     profile = broker.connect()
-                except Exception:
+                except Exception as exc:
+                    if is_network_error(exc):
+                        raise  # an outage at Sahi or on the network ends by itself; keep retrying
                     connect_failures += 1
                     managing = self.config.mode == "LIVE" and (self.strategy.position or self._pending_entry)
                     if not managing and self.config.max_connect_failures > 0 and connect_failures >= self.config.max_connect_failures:
                         self.log_event(
                             "ERROR",
-                            f"Sahi connect failed {connect_failures} times in a row (bad credentials, TOTP, or IP "
-                            "whitelist?). Stopping instead of retrying forever.",
+                            f"Sahi connect failed {connect_failures} times in a row: {exc}. Stopping instead of "
+                            "retrying forever.",
                         )
                         self.stop("Repeated Sahi connection failures")
                         return
@@ -627,10 +649,15 @@ class BotRuntime:
                 def on_tick(iid: int, ltp: float, ts_ms: int) -> None:
                     if self._stop_event.is_set():
                         return
-                    with self._lock:
-                        self._last_tick_monotonic = time.monotonic()
                     now_ist = datetime.fromtimestamp(ts_ms / 1000.0, tz=IST)
                     if iid == broker.nifty_instrument_id:
+                        # Only spot ticks count: option ticks must not hide a dead NIFTY stream.
+                        nonlocal backoff
+                        backoff = 2.0
+                        with self._lock:
+                            self._last_tick_monotonic = self._last_real_tick = time.monotonic()
+                            self._stale_after = STALE_FIRST_SEC
+                            self._silence_alerted = False
                         self._handle_spot_tick(ltp, ts_ms, now_ist)
                     elif self.strategy.position and iid == self.strategy.position.instrument_id:
                         self._option_feed_silent = False
@@ -641,7 +668,6 @@ class BotRuntime:
                     if self.strategy.position is not None:
                         sub_ids.append(self.strategy.position.instrument_id)
                 self._last_tick_monotonic = time.monotonic()
-                backoff = 2.0
                 broker.start_tick_stream(sub_ids, on_tick)
                 if not self._stop_event.is_set():
                     self.log_event("WARN", "Sahi tick stream ended unexpectedly; reconnecting...")

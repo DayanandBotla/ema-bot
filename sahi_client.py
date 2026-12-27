@@ -19,6 +19,29 @@ DEFAULT_NIFTY_FREEZE_QTY = 1755
 TERMINAL_STATUSES = ("Completed", "PartialFilled", "Rejected", "Cancelled")
 
 
+# Sahi allows 100 logins per key per trading day, so every reconnect in this process shares one login.
+# Held in memory only: (key_id, secret) -> {"api", "instruments", "expires_at"}.
+_LOGINS: dict[tuple[str, str], dict[str, Any]] = {}
+_LAST_LOGIN: dict[tuple[str, str], float] = {}
+# If Sahi rejects a login this soon after granting it, a new one would not help and only uses up the limit.
+MIN_RELOGIN_SEC = 300.0
+
+
+def is_network_error(exc: Exception) -> bool:
+    """True for an outage (no connection, timeout, HTTP 5xx), as opposed to a refused login."""
+    try:
+        from sahiapi import SahiConnectionException, SahiServerException, SahiTimeoutException
+    except ImportError:
+        return False
+    return isinstance(exc, (SahiConnectionException, SahiServerException, SahiTimeoutException))
+
+
+def _next_token_expiry(now_ist: datetime) -> datetime:
+    """Sahi tokens end at 06:00 IST."""
+    six = now_ist.replace(hour=6, minute=0, second=0, microsecond=0)
+    return six if now_ist < six else six + timedelta(days=1)
+
+
 class SLPlacementError(RuntimeError):
     """A broker stop could not be fully placed. `placed` lists the slices that are working."""
 
@@ -48,12 +71,32 @@ class SahiBrokerAdapter:
         self._subscribed_ids: set[int] = set()
 
     def connect(self) -> dict:
+        """Uses the day's existing Sahi login if it still works; otherwise logs in."""
         try:
-            from sahiapi import SahiAPI
+            from sahiapi import SahiAPI, SahiAuthenticationException
         except ImportError as exc:
             raise RuntimeError(
                 "sahiapi is not installed. Run: pip install sahiapi pyotp"
             ) from exc
+
+        key = (self.config.sahi_key_id.strip(), self.config.sahi_secret.strip())
+        login = _LOGINS.get(key)
+        if login and login["expires_at"] - datetime.now(IST) > timedelta(minutes=1):
+            try:
+                profile = login["api"].get_profile()
+            except SahiAuthenticationException:
+                _LOGINS.pop(key, None)
+                logger.warning("Sahi no longer accepts the existing login; logging in again.")
+            else:
+                self.api = login["api"]
+                self._instruments_cache = login["instruments"] or self.api.get_instruments()
+                self.nifty_instrument_id = self._find_nifty_index_id()
+                login["instruments"] = self._instruments_cache
+                return profile
+
+        since = time.monotonic() - _LAST_LOGIN.get(key, -math.inf)
+        if since < MIN_RELOGIN_SEC:
+            raise RuntimeError(f"Sahi rejected a login granted {since:.0f}s ago; not logging in again yet.")
 
         kwargs: dict[str, Any] = {
             "key_id": self.config.sahi_key_id.strip(),
@@ -64,9 +107,16 @@ class SahiBrokerAdapter:
             kwargs["totp"] = pyotp.TOTP(self.config.sahi_totp_secret.strip()).now()
 
         self.api = SahiAPI.from_credentials(**kwargs)
+        _LAST_LOGIN[key] = time.monotonic()
+        # Kept before the calls below, so a network error in them does not cost another login.
+        login = _LOGINS[key] = {
+            "api": self.api, "instruments": None,
+            "expires_at": self.api.token_expires_at or _next_token_expiry(datetime.now(IST)),
+        }
         profile = self.api.get_profile()
         self._instruments_cache = self.api.get_instruments()
         self.nifty_instrument_id = self._find_nifty_index_id()
+        login["instruments"] = self._instruments_cache
         logger.info("Connected to Sahi API. NIFTY 50 instrument_id=%s", self.nifty_instrument_id)
         return profile
 

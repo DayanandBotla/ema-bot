@@ -4,6 +4,13 @@ from dataclasses import dataclass, asdict
 from typing import Literal
 
 
+# Weekday F&O holidays from NSE circular FAOP/78112 (22 Dec 2026). Add the 2028 list when NSE publishes it.
+NSE_HOLIDAYS = (
+    "2026-12-25,2027-01-26,2027-03-10,2027-03-22,2027-03-26,2027-04-14,"
+    "2027-04-15,2027-04-19,2027-05-17,2027-06-16,2027-10-29"
+)
+
+
 @dataclass
 class BotConfig:
     # Execution mode
@@ -140,7 +147,7 @@ class BotConfig:
     square_off_ist: str = "15:15"
     use_next_expiry_after_1300: bool = True
     # NSE trading holidays, comma-separated YYYY-MM-DD (watchdog stays quiet; expiry calendar shifts)
-    market_holidays: str = ""
+    market_holidays: str = NSE_HOLIDAYS
     # Stop after this many consecutive Sahi connect failures (0 = retry forever)
     max_connect_failures: int = 10
 

@@ -19,6 +19,7 @@ def live_runtime(tmp: str, qty: int = 130) -> tuple[BotRuntime, MagicMock]:
     rt.running = True
     broker = MagicMock()
     broker.list_open_sl_orders.return_value = []
+    broker.get_net_qty.return_value = qty
     broker.get_quote_safe.return_value = {"ltp": 150.0}
     broker.place_catastrophe_sl.side_effect = lambda **kw: [{"id": "SL2", "qty": kw["qty"], "trigger": kw["trigger_rs"]}]
     rt.broker = broker

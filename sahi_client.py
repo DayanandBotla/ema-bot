@@ -349,6 +349,13 @@ class SahiBrokerAdapter:
                 return None
         return net
 
+    def get_net_avg_price(self, symbol: str) -> Optional[float]:
+        """Average price (rupees) of the broker's net position in `symbol`, or None when unavailable."""
+        for row in self.get_positions_safe():
+            if isinstance(row, dict) and row.get("symbol") == symbol and int(row.get("net_qty") or 0) != 0:
+                return float(row.get("net_avg_price") or 0) / 100.0 or None
+        return None
+
     def list_open_option_positions(self) -> Optional[list[dict]]:
         """Broker rows with non-zero net_qty in NFO NIFTY options, or None if unreadable."""
         if self.api is None or not hasattr(self.api, "get_positions"):

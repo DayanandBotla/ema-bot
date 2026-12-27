@@ -24,7 +24,7 @@ from costs import rates_from_config, round_trip_charges
 from journal import Journal
 from security import DashboardAuthMiddleware, check_bind_allowed
 from sahi_client import DEFAULT_NIFTY_FREEZE_QTY, TERMINAL_STATUSES, MarketSimulator, SahiBrokerAdapter, SLPlacementError
-from strategy import ActivePosition, CandleAggregator, ClosedTrade, EMASniperStrategy, IST
+from strategy import ActivePosition, Candle, CandleAggregator, ClosedTrade, EMASniperStrategy, IST
 
 load_dotenv()
 
@@ -79,6 +79,15 @@ def _coerce_like(current: Any, value: Any) -> Any:
 UNSAVED_SETTINGS = ("mode", "feed_source", "sahi_key_id", "sahi_secret", "sahi_totp_secret")
 
 
+RECHECKED_HALTS = (
+    "Cannot verify restored position", "Untracked broker", "Broker shows a SHORT", "Broker still holds", "Unreconciled BUY",
+)
+
+
+class StateUnreadable(ValueError):
+    """The saved state and its backup exist but cannot be read."""
+
+
 class ExitDeferred(RuntimeError):
     """The exit could not be completed safely now; it stays pending and is retried."""
 
@@ -127,6 +136,14 @@ class BotRuntime:
         self._sl_next_try = 0.0
         self._last_option_price_mono = 0.0
         self._option_feed_silent = False
+        # LIVE BUY sent whose result is not booked yet; saved before the order so a crash cannot lose it
+        self._pending_entry: Optional[dict] = None
+        self._manage_only = False  # resumed after a restart: manage the open position, take no entries
+        self._live_session = False  # LIVE was started and not stopped by the user or a halt
+        self._last_live_symbol: Optional[str] = None
+        self._position_mismatches = 0
+        self._last_audit = 0.0
+        self._last_bar_ts_ms: Optional[int] = None
         self._entry_features: dict = {}
         self._session_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
         self._state_path = state_path or (Path(os.getenv("EMA_BOT_STATE_DIR") or BASE_DIR) / "bot_state.json")
@@ -182,11 +199,17 @@ class BotRuntime:
                     "last_loss_ts_ms": self.strategy.last_loss_ts_ms,
                     "halted_reason": self.strategy.halted_reason,
                     "active_contract": self._active_contract,
+                    "pending_entry": self._pending_entry,
+                    "last_bar_ts_ms": self._last_bar_ts_ms,
+                    "live_session": self._live_session,
                     "position": asdict(self.strategy.position) if self.strategy.position else None,
                     "closed_trades": [asdict(t) for t in self.strategy.closed_trades],
                 }
             path = self._state_file()
-            _write_atomic(path, json.dumps(payload, indent=2))
+            text = json.dumps(payload, indent=2)
+            _write_atomic(path, text)
+            if payload["mode"] == "LIVE":
+                _write_atomic(self._backup_file(path), text)
         except Exception as exc:
             self.log_event("ERROR", f"Failed to persist state to {self._state_file()}: {exc}")
 
@@ -197,31 +220,63 @@ class BotRuntime:
         base = self._state_path
         return base.with_name(f"{base.stem}_{mode}_{feed}{base.suffix or '.json'}")
 
-    def _live_open_position_today(self) -> Optional[str]:
-        """Symbol of a LIVE position recorded today (per-mode file or legacy shared file), if any."""
-        today = datetime.now(IST).strftime("%Y-%m-%d")
-        for path in (self._state_file("LIVE", "SAHI"), self._state_path):
+    @staticmethod
+    def _backup_file(path: Path) -> Path:
+        return path.with_name(path.stem + "_backup" + path.suffix)
+
+    def _read_state(self, path: Path) -> Optional[dict]:
+        """State from `path`, else from its backup. None when there is none; raises when neither can be read."""
+        if not path.exists():
+            return None
+        errors = []
+        for candidate in (path, self._backup_file(path)):
             try:
-                if not path.exists():
-                    continue
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if data.get("date_ist") == today and data.get("mode") == "LIVE" and data.get("position"):
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+                errors.append(f"{candidate.name}: not a JSON object")
+            except (OSError, ValueError) as exc:
+                errors.append(f"{candidate.name}: {exc}")
+        raise StateUnreadable("State file and backup unreadable: " + "; ".join(errors))
+
+    def _unfinished_live_state(self) -> Optional[str]:
+        """Describes a LIVE trade the bot has not finished (any date), or None. Unreadable state counts as one."""
+        try:
+            data = self._read_state(self._state_file("LIVE", "SAHI"))
+        except StateUnreadable as exc:
+            return f"unknown: {exc}"
+        if data:
+            if data.get("position"):
                 return str(data["position"].get("symbol") or "unknown")
+            if data.get("pending_entry") and data.get("date_ist") == datetime.now(IST).strftime("%Y-%m-%d"):
+                return f"unconfirmed BUY {data['pending_entry'].get('symbol')}"
         return None
+
+    def _live_session_interrupted(self) -> bool:
+        """True when LIVE was running today and the process went away without a stop."""
+        try:
+            data = self._read_state(self._state_file("LIVE", "SAHI")) or {}
+        except StateUnreadable:
+            return False
+        return bool(data.get("live_session")) and data.get("date_ist") == datetime.now(IST).strftime("%Y-%m-%d")
 
     def _load_persisted_state(self) -> None:
         path = self._state_file()
-        if not path.exists():
-            return
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            self.log_event("ERROR", f"Could not read state file {path}: {exc}")
+            data = self._read_state(path)
+        except StateUnreadable as exc:
+            self.log_event("ERROR", str(exc))
+            return
+        if data is None:
             return
         today = datetime.now(IST).strftime("%Y-%m-%d")
         if data.get("date_ist") != today:
+            if self.config.mode == "LIVE" and data.get("mode") == "LIVE" and data.get("position"):
+                # Daily counters are stale, but the position must be checked against the broker.
+                with self._lock:
+                    self._active_contract = data.get("active_contract")
+                    self.strategy.position = ActivePosition.from_saved(data["position"])
+                self.log_event("ERROR", f"Position from {data.get('date_ist')} was never closed in the bot; checking the broker.")
             return
         if data.get("mode") and data.get("mode") != self.config.mode:
             return
@@ -234,8 +289,12 @@ class BotRuntime:
             self.strategy.day_losses = int(data.get("day_losses") or 0)
             self.strategy.last_loss_ts_ms = data.get("last_loss_ts_ms")
             self.strategy.last_loss_direction = data.get("last_loss_direction")
-            self.strategy.halted_reason = data.get("halted_reason")
+            halted = data.get("halted_reason")
+            # Halts about the broker's positions are re-checked on every LIVE connect, not remembered.
+            self.strategy.halted_reason = None if halted and halted.startswith(RECHECKED_HALTS) else halted
             self._active_contract = data.get("active_contract")
+            self._pending_entry = data.get("pending_entry")
+            self._last_bar_ts_ms = data.get("last_bar_ts_ms")
             self.strategy.closed_trades = [
                 ClosedTrade(**row) for row in (data.get("closed_trades") or [])
             ]
@@ -293,7 +352,31 @@ class BotRuntime:
             self._save_settings()
             return self.config
 
-    def start(self) -> None:
+    def resume_or_autostart(self, auto_start_paper: bool) -> None:
+        """
+        Server start: a recorded LIVE position is always picked up again (managing it only, no new
+        entries). Otherwise PAPER starts if enabled. LIVE itself is only ever started by the user.
+        """
+        unfinished = self._unfinished_live_state()
+        if unfinished:
+            before = (self.config.mode, self.config.feed_source)
+            try:
+                self.config.mode, self.config.feed_source = "LIVE", "SAHI"
+                self.start(manage_only=True)
+                self.log_event("ERROR", f"Server restarted with a LIVE trade recorded ({unfinished}). Managing it; no new entries.")
+            except Exception as exc:
+                self.config.mode, self.config.feed_source = before
+                self.log_event(
+                    "ERROR", f"LIVE trade recorded ({unfinished}) but the bot cannot manage it: {exc} "
+                    "CHECK THE BROKER TERMINAL NOW.")
+            return
+        if self._live_session_interrupted():
+            self.log_event("ERROR", "Server restarted while LIVE was running. LIVE is now OFF; start it again from the dashboard.")
+        if auto_start_paper:
+            self.config.mode = "PAPER"
+            self.start()
+
+    def start(self, manage_only: bool = False) -> None:
         with self._lock:
             if self.running:
                 return
@@ -305,14 +388,20 @@ class BotRuntime:
                     "LIVE mode is disabled on this server. Set ALLOW_LIVE_TRADING=true in .env and restart to allow it."
                 )
             if self.config.mode != "LIVE":
-                live_symbol = self._live_open_position_today()
+                live_symbol = self._unfinished_live_state()
                 if live_symbol:
                     raise ValueError(
-                        f"A LIVE position ({live_symbol}) is recorded for today. Start in LIVE mode so the bot "
+                        f"A LIVE position ({live_symbol}) is recorded. Start in LIVE mode so the bot "
                         "reconciles and manages it, or flatten it at the broker and delete the LIVE state file."
                     )
 
             self.strategy = EMASniperStrategy(self.config)
+            self._active_contract = None
+            self._pending_entry = None
+            self._last_bar_ts_ms = None
+            self._last_live_symbol = None
+            self._position_mismatches = 0
+            self._manage_only = manage_only
             self._load_persisted_state()
             self.aggregator = CandleAggregator(self.config.timeframe_min)
             self._stop_event.clear()
@@ -321,7 +410,11 @@ class BotRuntime:
             self._last_option_price_mono = time.monotonic()
             self._option_feed_silent = False
             self.running = True
-            self.status_text = f"RUNNING ({self.config.mode} / {self.config.feed_source})"
+            self.status_text = f"RUNNING ({self.config.mode} / {self.config.feed_source})" + (
+                " - managing open position only" if manage_only else "")
+            self._live_session = self.config.mode == "LIVE" and not manage_only
+            if self.config.mode == "LIVE":
+                self._save_state()
 
             target = self._run_simulator_loop if self.config.feed_source == "SIMULATOR" else self._run_sahi_loop
             self._thread = threading.Thread(target=target, daemon=True)
@@ -335,7 +428,7 @@ class BotRuntime:
                 f"MaxLoss=₹{self.config.max_daily_loss_rs:,.0f} | Sizing={self.config.sizing_mode}",
             )
 
-    def stop(self, reason: str = "Stopped by user") -> None:
+    def stop(self, reason: str = "Stopped by user", server_shutdown: bool = False) -> None:
         # Signal the worker threads before taking the lock so a stop is never queued behind an order.
         self._stop_event.set()
         with self._lock:
@@ -351,6 +444,9 @@ class BotRuntime:
                 self.broker.stop_stream()
             self.running = False
             self.status_text = f"STOPPED ({reason})"
+            if self.config.mode == "LIVE" and not server_shutdown:
+                self._live_session = False
+                self._save_state()
             self.log_event("WARN", f"Bot stopped: {reason}")
 
     def stop_flat(self, reason: str = "Stopped from dashboard") -> tuple[bool, str]:
@@ -358,6 +454,11 @@ class BotRuntime:
         if self.strategy.position is not None:
             self.manual_square_off()
         with self._lock:
+            if self._pending_entry is not None:
+                return False, (
+                    f"A BUY on {self._pending_entry['symbol']} is still unconfirmed; bot kept running to manage it "
+                    "if it filled. Check the broker terminal."
+                )
             if self.strategy.position is not None:
                 return False, (
                     f"Exit for {self.strategy.position.symbol} did not complete; bot kept running so it "
@@ -429,8 +530,10 @@ class BotRuntime:
                     elif hhmm >= self.config.square_off_ist and not self._order_in_flight:
                         # Clock-driven square-off: does not depend on a spot tick arriving.
                         self._execute_exit(f"Auto Square-Off ({self.config.square_off_ist} IST, watchdog)", now_ist)
+            self._resolve_pending_entry(now_ist)
             self._check_option_price_age(now_ist)
             self._poll_catastrophe_sl(now_ist)
+            self._audit_position(now_ist)
             self._ensure_broker_sl(now_ist)
             if elapsed > 20.0 and broker is not None:
                 self.log_event(
@@ -453,7 +556,8 @@ class BotRuntime:
                     profile = broker.connect()
                 except Exception:
                     connect_failures += 1
-                    if self.config.max_connect_failures > 0 and connect_failures >= self.config.max_connect_failures:
+                    managing = self.config.mode == "LIVE" and (self.strategy.position or self._pending_entry)
+                    if not managing and self.config.max_connect_failures > 0 and connect_failures >= self.config.max_connect_failures:
                         self.log_event(
                             "ERROR",
                             f"Sahi connect failed {connect_failures} times in a row (bad credentials, TOTP, or IP "
@@ -485,6 +589,9 @@ class BotRuntime:
                         )
                 if self.config.mode == "LIVE":
                     self._reconcile_with_broker(broker)
+                    self._stop_if_halted_and_flat()
+                    if self._stop_event.is_set():
+                        return
 
                 def on_tick(iid: int, ltp: float, ts_ms: int) -> None:
                     if self._stop_event.is_set():
@@ -584,27 +691,23 @@ class BotRuntime:
                 with self._lock:
                     self.strategy.halted_reason = f"Cannot verify restored position {pos.symbol} at broker; entries halted."
                 self.log_event("ERROR", self.strategy.halted_reason, now_ist)
-            elif net <= 0:
-                px = pos.current_option_price
-                for order in pos.sl_orders:
-                    sl = broker.cancel_and_confirm(order["id"])
-                    if sl.get("filled_qty") and sl.get("avg_price"):
-                        px = sl["avg_price"]
-                with self._lock:
-                    trade = self._close_with_costs(px, "Reconciled: broker shows flat", now_ist, {}, "RECONCILED_APPROX")
-                    self._save_state()
-                self.log_event(
-                    "WARN",
-                    f"Restored position {pos.symbol} is flat at broker; booked at ₹{px:.2f} (approximate).",
-                    now_ist,
-                )
+            elif net < 0:
+                self._halt_for_short(pos.symbol, net, now_ist)
+            elif net == 0:
+                self._drop_flat_position(broker, pos, now_ist)
             else:
                 if net != pos.qty:
                     self.log_event("WARN", f"Position qty mismatch {pos.symbol}: bot {pos.qty}, broker {net}; adopting broker.", now_ist)
                     with self._lock:
-                        pos.qty = net
+                        if net < pos.qty:
+                            self.strategy.reduce_position(pos.qty - net, pos.current_option_price)
+                        else:
+                            pos.original_qty += net - pos.qty
+                            pos.qty = net
                         self._save_state()
                 self.log_event("INFO", f"Reconciled restored position {pos.symbol}: broker net qty {net}.", now_ist)
+        elif self._pending_entry is not None:
+            self._resolve_pending_entry(now_ist, broker)
         else:
             rows = broker.list_open_option_positions()
             if rows is None:
@@ -614,6 +717,161 @@ class BotRuntime:
                 with self._lock:
                     self.strategy.halted_reason = f"Untracked broker NIFTY position(s) {syms}; entries halted."
                 self.log_event("ERROR", self.strategy.halted_reason, now_ist)
+
+    def _halt_for_short(self, symbol: str, net: int, now_ist: datetime) -> None:
+        """The account is net short. The bot never sells to open, so it halts and leaves the fix to a person."""
+        reason = f"Broker shows a SHORT position {symbol}:{net}. Entries halted. BUY IT BACK in the Sahi app now."
+        with self._lock:
+            if self.strategy.halted_reason == reason:
+                return
+            self.strategy.halted_reason = reason
+            self._save_state()
+        self.log_event("ERROR", reason, now_ist)
+        # Cancels the bot's SELL stops and clears its position; the exit sees the short and sells nothing.
+        self._request_exit("Broker is net short", now_ist)
+
+    def _drop_flat_position(self, broker: SahiBrokerAdapter, pos: ActivePosition, now_ist: datetime) -> None:
+        """The broker is flat in a position the bot still holds: book it approximately and clear it."""
+        px = pos.current_option_price
+        for order in pos.sl_orders:
+            sl = broker.cancel_and_confirm(order["id"])
+            if sl.get("filled_qty") and sl.get("avg_price"):
+                px = sl["avg_price"]
+        opened_on = pos.context.get("date_ist")
+        with self._lock:
+            if opened_on and opened_on != now_ist.strftime("%Y-%m-%d"):
+                # Closed on an earlier day: booking it now would distort today's P&L and loss limits.
+                self.strategy.position = None
+                note = f"not booked; take the {opened_on} result from the contract note"
+            else:
+                self._close_with_costs(px, "Reconciled: broker shows flat", now_ist, {}, "RECONCILED_APPROX")
+                note = f"booked at ₹{px:.2f} (approximate)"
+            self._clear_pending_exit()
+            self._save_state()
+        self.log_event("WARN", f"Restored position {pos.symbol} is flat at broker; {note}.", now_ist)
+
+    def _clear_pending_entry(self) -> None:
+        with self._lock:
+            self._pending_entry = None
+            if (self.strategy.halted_reason or "").startswith("Unreconciled BUY"):
+                self.strategy.halted_reason = None  # the outcome is known now
+            self._save_state()
+
+    def _resolve_pending_entry(
+        self, now_ist: datetime, broker: Optional[SahiBrokerAdapter] = None, give_up_after_sec: float = 60.0
+    ) -> None:
+        """
+        LIVE: settles a BUY whose result was lost (timeout or crash). Adopts the position when the broker
+        shows one; treats it as unfilled only after `give_up_after_sec` of readable, flat positions.
+        """
+        with self._lock:
+            entry = self._pending_entry
+            broker = broker or self.broker
+            if entry is None or broker is None or self._order_in_flight or self.strategy.position is not None:
+                return
+        net = broker.get_net_qty(entry["symbol"])
+        if net is None:
+            return
+        if net < 0:
+            self._halt_for_short(entry["symbol"], net, now_ist)
+            return
+        if net == 0:
+            if time.time() - float(entry["sent_at"]) >= give_up_after_sec:
+                self.log_event("WARN", f"BUY {entry['symbol']} did not fill (broker flat).", now_ist)
+                self._clear_pending_entry()
+                self._stop_if_halted_and_flat()
+            return
+        price = broker.get_net_avg_price(entry["symbol"]) or float(entry["ltp"])
+        contract = entry["contract"]
+        with self._lock:
+            if self._pending_entry is not entry or self.strategy.position is not None:
+                return
+            self._active_contract = contract
+            self._entry_features = entry.get("features") or {}
+            pos = self.strategy.open_position(
+                option_type=entry["option_type"], symbol=entry["symbol"], instrument_id=int(contract["id"]),
+                strike=int(entry["strike"]), qty=net, lots=max(1, net // max(1, int(entry["lot_size"]))),
+                entry_option_price=price, signal_candle=Candle(**entry["signal_candle"]),
+                quality_score=int(entry["quality_score"]), now_ist=now_ist, sl_level=entry.get("sl_level"),
+            )
+            self._stamp_entry(pos, {"ltp": entry["ltp"]}, Candle(**entry["signal_candle"]), now_ist,
+                              fill_source="BROKER_NET_AVG", contract=contract)
+            self._entry_features = {}
+            self._clear_pending_entry()
+        self.log_event("WARN", f"Adopted {pos.symbol} {net} qty @ ₹{price:.2f} from a BUY whose result was lost.", now_ist)
+        try:
+            broker.subscribe_extra([pos.instrument_id])
+        except Exception as exc:
+            self.log_event("WARN", f"Live price subscription failed for {pos.symbol}: {exc}", now_ist)
+        self._ensure_broker_sl(now_ist)
+
+    @staticmethod
+    def _seconds_open(pos: ActivePosition) -> float:
+        return time.time() - float(pos.context.get("opened_at") or 0)
+
+    def _sold_outside(self, broker: SahiBrokerAdapter, pos: ActivePosition) -> bool:
+        """
+        Before a SELL: if the broker holds less than the bot thinks (the user closed it by hand), books the
+        difference so the bot cannot sell into a short. Two reads must agree; a position younger than 20 s
+        is trusted because the broker's position list may lag its fill.
+        """
+        net = broker.get_net_qty(pos.symbol)
+        if net is None or net >= pos.qty or (net >= 0 and self._seconds_open(pos) < 20):
+            return False
+        time.sleep(1.0)
+        if broker.get_net_qty(pos.symbol) != net:
+            return False
+        with self._lock:
+            self.strategy.reduce_position(pos.qty - max(0, net), pos.current_option_price)
+            self._save_state()
+        return True
+
+    def _audit_position(self, now_ist: datetime, min_interval_sec: float = 30.0) -> None:
+        """LIVE: compares the bot's quantity with the broker's. Acts only when two reads in a row disagree."""
+        with self._lock:
+            pos = self.strategy.position
+            broker = self.broker
+            symbol = pos.symbol if pos else self._last_live_symbol
+            if (
+                self.config.mode != "LIVE" or broker is None or symbol is None or self._order_in_flight
+                or self._pending_entry is not None or time.monotonic() - self._last_audit < min_interval_sec
+                or (pos is not None and (pos.sell_uncertain or self._seconds_open(pos) < 20))
+            ):
+                return
+            self._last_audit = time.monotonic()
+            expected = pos.qty if pos else 0
+        net = broker.get_net_qty(symbol)
+        with self._lock:
+            if net is None or self._order_in_flight or self.strategy.position is not pos or (pos and pos.qty != expected):
+                return
+            if net == expected:
+                self._position_mismatches = 0
+                if (self.strategy.halted_reason or "").startswith("Cannot verify restored position"):
+                    self.strategy.halted_reason = None
+                    self.log_event("INFO", f"Position {symbol} verified at the broker; halt lifted.", now_ist)
+                return
+            self._position_mismatches += 1
+            if self._position_mismatches < 2:
+                self._last_audit = 0.0  # confirm on the next watchdog pass
+                return
+            self._position_mismatches = 0
+        if net < 0:
+            self._halt_for_short(symbol, net, now_ist)
+        elif pos is None:
+            reason = f"Broker still holds {symbol}:{net} but the bot is flat; entries halted. Close it in the Sahi app."
+            if self.strategy.halted_reason != reason:
+                self.strategy.halted_reason = reason
+                self.log_event("ERROR", reason, now_ist)
+        elif net == 0:
+            self._request_exit("Position closed at the broker", now_ist)
+            self._stop_if_halted_and_flat()
+        elif net < pos.qty:
+            self.log_event("WARN", f"{symbol} reduced outside the bot: {pos.qty} to {net} qty.", now_ist)
+            with self._lock:
+                self.strategy.reduce_position(pos.qty - net, pos.current_option_price)
+                self._save_state()
+        else:
+            self.log_event("ERROR", f"Broker holds {net} {symbol} but the bot manages only {pos.qty}. Check the extra quantity.", now_ist)
 
     def _journal(self) -> Journal:
         path = Path(os.getenv("EMA_BOT_JOURNAL_DIR") or self.config.journal_dir)
@@ -726,6 +984,8 @@ class BotRuntime:
                 self._journal_decision(decision, closed, now_ist, f"SKIPPED: {why}")
                 return
             allowed, why = self.strategy.can_enter_new_trade(now_ist)
+            if self._manage_only:
+                allowed, why = False, "resumed after a restart: managing the open position only"
             if not allowed:
                 self.log_event("WARN", f"Signal skipped ({decision.action}): {why}", now_ist)
                 self._journal_decision(decision, closed, now_ist, f"SKIPPED: {why}")
@@ -800,6 +1060,9 @@ class BotRuntime:
 
         with self._lock:
             if self._order_in_flight or self.strategy.position is not None:
+                return
+            if self._pending_entry is not None:
+                self.log_event("WARN", f"Signal skipped ({option_type}): an earlier BUY is still unresolved.", now_ist)
                 return
             if self.config.feed_source != "SAHI" or self.broker is None:
                 lot_size = self.config.default_lot_size
@@ -880,6 +1143,14 @@ class BotRuntime:
             fill_source = "PAPER_ASK" if ask else "PAPER_LTP+slippage"
 
             if is_live:
+                with self._lock:
+                    self._pending_entry = {
+                        "symbol": contract["symbol"], "contract": contract, "option_type": option_type,
+                        "strike": atm_strike, "lot_size": lot_size, "ltp": opt_ltp, "quality_score": quality_score,
+                        "sl_level": sl_level, "signal_candle": asdict(signal_candle), "sent_at": time.time(),
+                        "features": self._entry_features,
+                    }
+                    self._save_state()
                 try:
                     fill = broker.place_market_order(
                         symbol=contract["symbol"],
@@ -891,6 +1162,7 @@ class BotRuntime:
                 except RuntimeError as exc:
                     # Known outcome: every order is terminal with zero fill.
                     self.log_event("WARN", f"Entry BUY not filled ({contract['symbol']}): {exc}", now_ist)
+                    self._clear_pending_entry()
                     return
                 except Exception as exc:
                     self.log_event("ERROR", f"Entry BUY raised ({contract['symbol']}); reconciling: {exc}", now_ist)
@@ -918,7 +1190,8 @@ class BotRuntime:
                         )
                     qty = max(0, net)
                     if qty == 0:
-                        self.log_event("WARN", f"Entry BUY on {contract['symbol']} did not fill (broker flat).", now_ist)
+                        # Keep watching: an order that timed out can still fill a moment later.
+                        self.log_event("WARN", f"Entry BUY on {contract['symbol']} shows no fill yet; watching the broker.", now_ist)
                         return
                 if fill.get("partial_fill"):
                     self.log_event("WARN", f"Partial BUY fill on {contract['symbol']}: holding {qty} qty.", now_ist)
@@ -926,6 +1199,7 @@ class BotRuntime:
 
             with self._lock:
                 self._active_contract = contract
+                self._pending_entry = None
                 pos = self.strategy.open_position(
                     option_type=option_type,
                     symbol=contract["symbol"],
@@ -1111,6 +1385,8 @@ class BotRuntime:
                         pos.sell_uncertain = False
                         self.strategy.reduce_position(pos.qty - max(0, net), pos.current_option_price)
                         self._save_state()
+                elif pos.qty > 0 and self._sold_outside(broker, pos):
+                    reason = f"{reason} (closed or reduced outside the bot)"
 
                 if pos.qty > 0:
                     fill = broker.place_market_order(
@@ -1197,7 +1473,10 @@ class BotRuntime:
             "entry_slippage_vs_ltp": round(pos.entry_option_price - ltp, 2) if ltp else None,
             "expiry_date": (contract or {}).get("expiry_date"),
             "order_id": order_id,
+            "opened_at": time.time(),
         })
+        if self.config.mode == "LIVE":
+            self._last_live_symbol = pos.symbol
         est = round_trip_charges(pos.entry_option_price, pos.entry_option_price, pos.qty, rates_from_config(self.config))
         pos.est_cost_rs = est["total_rs"]
 
@@ -1271,8 +1550,12 @@ class BotRuntime:
 
     def _stop_if_halted_and_flat(self) -> None:
         """A halt only stops the bot once flat; with a position open it keeps managing the exit."""
-        if self.strategy.halted_reason and self.strategy.position is None and self.running:
+        if self.strategy.position is not None or self._pending_entry is not None or not self.running:
+            return
+        if self.strategy.halted_reason:
             self.stop(self.strategy.halted_reason)
+        elif self._manage_only:
+            self.stop("Resumed LIVE trade is closed; start LIVE or PAPER again from the dashboard")
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -1318,17 +1601,15 @@ runtime = BotRuntime()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     auto_start = os.getenv("AUTO_START_PAPER", "true").strip().lower() not in ("0", "false", "no", "off")
-    if auto_start:
-        try:
-            runtime.config.mode = "PAPER"
-            runtime.start()
-        except Exception as exc:
-            runtime.log_event("ERROR", f"Auto-start in PAPER mode failed: {exc}")
+    try:
+        runtime.resume_or_autostart(auto_start)
+    except Exception as exc:
+        runtime.log_event("ERROR", f"Auto-start in PAPER mode failed: {exc}")
     try:
         yield
     finally:
         if runtime.running:
-            runtime.stop("Server shutdown")
+            runtime.stop("Server shutdown", server_shutdown=True)
 
 
 app = FastAPI(title="Sahi EMA 22/44 Intraday Sniper Bot", lifespan=lifespan, docs_url=None, redoc_url=None,

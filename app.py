@@ -25,6 +25,7 @@ from costs import rates_from_config, round_trip_charges
 from journal import Journal
 from security import DashboardAuthMiddleware, check_bind_allowed
 from sahi_client import (
+    ENTRY_QUOTE_RETRIES,
     DEFAULT_NIFTY_FREEZE_QTY, TERMINAL_STATUSES, MarketSimulator, SahiBrokerAdapter, SLPlacementError, is_network_error,
 )
 from strategy import ActivePosition, Candle, CandleAggregator, ClosedTrade, EMASniperStrategy, IST
@@ -1205,7 +1206,7 @@ class BotRuntime:
 
         try:
             contract = broker.find_atm_option(spot, option_type, now_ist)
-            quote = broker.get_quote_snapshot(contract["id"])
+            quote = broker.get_quote_snapshot(contract["id"], rate_limit_retries=ENTRY_QUOTE_RETRIES)
             opt_ltp = float(quote["ltp"])
             spread_pct = quote.get("spread_pct")
             ask = quote.get("ask")

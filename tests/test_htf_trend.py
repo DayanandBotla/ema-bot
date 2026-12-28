@@ -3,7 +3,7 @@ from dataclasses import replace
 from datetime import datetime
 
 from config import BotConfig
-from strategy import Candle, EMASniperStrategy, IST, compute_atr_series
+from strategy import Candle, EMASniperStrategy, IST
 from tests.test_phase2_filters import BASE, first_ce_signal
 
 OPEN = int(datetime(2026, 12, 11, 9, 15, tzinfo=IST).timestamp() * 1000)
@@ -41,19 +41,8 @@ class TestHigherTimeframeTrend(unittest.TestCase):
         self.assertEqual(d.action, "REJECTED")
         self.assertIn("15m Trend", d.reason)
 
-
-class TestAtrStop(unittest.TestCase):
-    def test_off_by_default(self):
-        self.assertIsNone(first_ce_signal(BASE)[1].sl_level)
-
-    def test_stop_is_atr_multiple_from_entry(self):
-        strat, d = first_ce_signal(replace(BASE, enable_atr_stop=True, atr_stop_mult=1.5))
-        atr = compute_atr_series(strat.candles[-120:], 14)[-1]
-        self.assertAlmostEqual(d.sl_level, d.candle.close - 1.5 * atr)
-        self.assertAlmostEqual(strat._atr_sl("PE", d.candle), d.candle.close + 1.5 * atr)
-
     def test_bad_values_are_refused(self):
-        for bad in ({"atr_stop_mult": 0}, {"htf_minutes": 5}, {"htf_minutes": 17}, {"htf_ema": 1}, {"warmup_days": 0}):
+        for bad in ({"htf_minutes": 5}, {"htf_minutes": 17}, {"htf_ema": 1}, {"warmup_days": 0}):
             self.assertTrue(BotConfig(**bad).validate(), bad)
         self.assertEqual(BotConfig().validate(), [])
 

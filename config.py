@@ -118,9 +118,6 @@ class BotConfig:
     # Stop-loss & trailing exits ("Let Chart Move Run" defaults: TSL Off, EMA22 Trail Off)
     sl_buffer_pts: float = 3.0         # Buffer beyond signal candle low/high
     sl_on_candle_close: bool = True    # Trigger signal-candle SL on 5-min close
-    # Crossover entries: stop at entry -/+ atr_stop_mult x ATR instead of the signal candle's low/high
-    enable_atr_stop: bool = False
-    atr_stop_mult: float = 1.5
     # Exit as soon as spot touches the SL level instead of waiting for the 5-min close.
     enable_sl_on_touch: bool = False
     # Once the trade has moved r_trail_start_r x R in favour, exit when it gives back r_trail_gap_r x R
@@ -227,8 +224,6 @@ class BotConfig:
             errors.append("option_stale_exit_sec cannot be negative.")
         if self.r_trail_start_r <= 0 or self.r_trail_gap_r <= 0:
             errors.append("R-trail start and gap must be greater than 0.")
-        if self.atr_stop_mult <= 0:
-            errors.append("ATR stop multiple must be greater than 0.")
         if self.htf_minutes <= self.timeframe_min or self.htf_minutes % max(1, self.timeframe_min):
             errors.append("Higher timeframe must be a larger multiple of the candle timeframe.")
         if self.htf_ema < 2 or self.htf_slope_lookback < 1:

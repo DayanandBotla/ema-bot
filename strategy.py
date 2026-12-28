@@ -594,7 +594,6 @@ class EMASniperStrategy:
             checks=checks,
             reason=reason,
             features=features,
-            sl_level=self._atr_sl(direction, candle) if passed and self.config.enable_atr_stop else None,
         )
 
     def _score_bar(self, candle: Candle, direction: str, c22: float, c44: float, p22: float) -> dict:
@@ -733,15 +732,6 @@ class EMASniperStrategy:
             "dir_ok": dir_ok, "body_ok": body_ok, "rng_ok": rng_ok, "atr_ok": atr_ok, "adx_ok": adx_ok,
             "ema44_ok": ema44_ok, "shadow_block": shadow_block, "atr_val": atr_val,
         }
-
-    def _atr_sl(self, direction: str, candle: Candle) -> Optional[float]:
-        """Stop at the entry close -/+ atr_stop_mult x ATR (None without ATR: the signal-candle stop is used)."""
-        window = self.candles[-max(120, self.config.atr_period * 4) :]
-        atr = compute_atr_series(window, self.config.atr_period, self.config.session_aware_atr)[-1]
-        if not atr:
-            return None
-        gap = self.config.atr_stop_mult * atr
-        return candle.close - gap if direction == "CE" else candle.close + gap
 
     def _htf_trend(self) -> Optional[tuple[float, float, float]]:
         """(close, EMA, EMA htf_slope_lookback candles earlier) at the last closed higher-timeframe candle."""

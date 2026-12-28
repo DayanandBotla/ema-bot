@@ -30,24 +30,18 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
 - State is kept per mode and feed (`bot_state_<mode>_<feed>.json`, plus a backup for LIVE); starting PAPER is refused while a LIVE trade is unfinished or its state is unreadable. On every LIVE connect the position is reconciled with the broker.
 - P&L (PAPER and LIVE) is net of itemised charges (`costs.py`; STT 0.15% on sold premium since 1 Apr 2026). PAPER buys at the ask and sells at the bid.
 
-## Second paper version (`profiles/v2_trend_atr.json`)
-- **15-minute trend** (`enable_htf_trend_filter`): CE only when the last closed 15-minute candle is above its EMA 20 and that EMA is rising versus 2 candles earlier; PE mirrored. In this profile it replaces the EMA 44 slope and anti-chop filters.
-- **ATR stop** (`enable_atr_stop`): initial stop at entry -/+ 1.5 x ATR(14), checked on the 5-min close, with a 3R trail.
-- Both are off by default. `htf_trend` is logged in shadow mode on every crossover.
-- Run it as a separate instance: copy the profile to `bot_state_settings.json` in its own `EMA_BOT_STATE_DIR`, and set its own `EMA_BOT_JOURNAL_DIR` and `PORT`.
-- Backtest, 1 lot after costs. Neither profile has a proven edge, and with real option prices this one earned less than the defaults:
+## Test A (`profiles/v3_trend_ema50.json`)
+- All default rules, plus one filter (`enable_htf_trend_filter`): CE only when the last closed 15-minute candle is above its EMA 50 and that EMA is rising versus 3 candles earlier; PE mirrored.
+- The filter is off by default, and its verdict is logged on every crossover either way.
+- To run it, copy the profile to `bot_state_settings.json` in the bot's `EMA_BOT_STATE_DIR`. Keep `warmup_days` at 30: with 5 days of history the EMA 50 is wrong or missing.
+- Backtest, 1 lot after costs, not proven:
 
-  | | This profile | Defaults |
-  | --- | --- | --- |
-  | Real option prices, 15 Dec 2025 to 14 Dec 2026 | 61 trades, profit factor 1.09, net Rs 7,701 | 68 trades, 1.27, Rs 20,086 |
-  | Modelled prices, 16 Aug 2024 to 24 Dec 2026 | 121 trades, 1.06, Rs 8,568 | 134 trades, 1.02, Rs 2,854 |
+  | | Trades | Profit factor | Net Rs | Net Rs without the best 5 trades |
+  | --- | --- | --- | --- | --- |
+  | Real option prices, 15 Dec 2025 to 14 Dec 2026 | 22 | 2.89 | 34,216 | -4,375 |
+  | Modelled prices, 16 Aug 2024 to 24 Dec 2026 | 45 | 1.67 | 28,169 | -12,093 |
 
   The modelled row uses the option-pricing fix in PR 5. Without that fix `backtest.py` prints profits that are too high.
-
-## Third paper version, Test A (`profiles/v3_trend_ema50.json`)
-- All default rules, plus one filter: CE only when the last closed 15-minute candle is above its EMA 50 and that EMA is rising versus 3 candles earlier; PE mirrored.
-- Runs as its own instance, like the second version.
-- Backtest 16 Aug 2024 to 24 Dec 2026 with corrected option prices, 1 lot: 45 trades, profit factor 1.67, net Rs 28,169. Without the best five trades it loses Rs 12,093, so it is not proven.
 
 ## Settings, alerts and heartbeat
 - Dashboard settings are saved to `bot_state_settings.json` when you press Start and survive restarts. Mode, feed and credentials are never saved there. Delete the file to return to the defaults.

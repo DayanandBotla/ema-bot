@@ -164,7 +164,7 @@ class BotRuntime:
         self._live_session = False  # LIVE was started and not stopped by the user or a halt
         self._last_live_symbol: Optional[str] = None
         self._position_mismatches = 0
-        self._last_audit = 0.0
+        self._last_audit = float("-inf")
         self._last_bar_ts_ms: Optional[int] = None
         self._entry_features: dict = {}
         self._session_date_ist = datetime.now(IST).strftime("%Y-%m-%d")
@@ -910,7 +910,7 @@ class BotRuntime:
                 return
             self._position_mismatches += 1
             if self._position_mismatches < 2:
-                self._last_audit = 0.0  # confirm on the next watchdog pass
+                self._last_audit = float("-inf")  # confirm on the next watchdog pass
                 return
             self._position_mismatches = 0
         if net < 0:

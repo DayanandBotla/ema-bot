@@ -50,6 +50,11 @@ class SLPlacementError(RuntimeError):
         self.placed = placed
 
 
+# A longer Retry-After comes from a minute or day limit; a signal is stale by then.
+MAX_QUOTE_WAIT_SEC = 2
+ENTRY_QUOTE_RETRIES = 4
+
+
 class SahiBrokerAdapter:
     """
     Production adapter for Sahi Broker APIs (official `sahiapi` Python SDK).
@@ -265,11 +270,23 @@ class SahiBrokerAdapter:
         rows = raw.get("candles", []) if isinstance(raw, dict) else (raw or [])
         return [c for c in self._parse_candle_rows(rows) if from_ms <= c.timestamp_ms <= to_ms]
 
-    def get_quote_snapshot(self, instrument_id: int) -> dict[str, Optional[float]]:
-        """Fetches LTP and optional bid/ask spread% for an instrument."""
+    def get_quote_snapshot(self, instrument_id: int, rate_limit_retries: int = 0) -> dict[str, Optional[float]]:
+        """
+        Fetches LTP and optional bid/ask spread% for an instrument. Sahi allows one quote call per second
+        for the whole account, so when several bots signal on the same bar the SDK's single retry is not
+        enough: `rate_limit_retries` adds further waits of the length Sahi asks for.
+        """
         if self.api is None:
             raise RuntimeError("Sahi API is not connected.")
-        resp = self.api.get_quotes(instrument_id) or {}
+        for attempts_left in range(rate_limit_retries, -1, -1):
+            try:
+                resp = self.api.get_quotes(instrument_id) or {}
+                break
+            except Exception as exc:
+                wait = getattr(exc, "retry_after", None)
+                if not attempts_left or wait is None or wait > MAX_QUOTE_WAIT_SEC:
+                    raise
+                time.sleep(wait)
         quote = (resp.get("data") or {}).get(str(instrument_id))
         if not isinstance(quote, dict):
             raise RuntimeError(f"Missing quote data for instrument {instrument_id}")

@@ -44,6 +44,7 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
   The modelled row uses the option-pricing fix in PR 5. Without that fix `backtest.py` prints profits that are too high.
 
 ## Settings, alerts and heartbeat
+- The dashboard shows what the bot is doing, today's P&L, the open trade and the chart. Settings and the activity log are folded away at the bottom. Settings can be changed only while the bot is stopped, and Start sends only the ones you changed.
 - Dashboard settings are saved to `bot_state_settings.json` when you press Start and survive restarts. Mode, feed and credentials are never saved there. Delete the file to return to the defaults.
 - Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` to receive trades, errors, starts and stops on Telegram. Repeats of the same error are sent once per 10 minutes.
 - The bot logs in to Sahi once a day and reuses that login when it reconnects (Sahi allows 100 per key per day). `market_holidays` holds the NSE holidays to the end of 2027; add the next list each December.

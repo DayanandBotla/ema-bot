@@ -86,6 +86,12 @@ class BotConfig:
     enable_expiry_day_cutoff: bool = False     # F4: no entries on weekly expiry day after expiry_day_cutoff_ist
     expiry_day_cutoff_ist: str = "11:00"
     enable_same_dir_block_after_loss: bool = False  # Anti-FOMO: after a loss, same direction blocked until an opposite cross
+    # 15-minute trend: CE only when the last closed higher-timeframe candle is above its EMA and that EMA is
+    # rising versus htf_slope_lookback candles earlier; PE mirrored. Needs ~3 weeks of warm-up (warmup_days).
+    enable_htf_trend_filter: bool = False
+    htf_minutes: int = 15
+    htf_ema: int = 20
+    htf_slope_lookback: int = 2
     # No-chase cap: skip any entry (crossover or follow-up) whose close is more than max_chase_atr x ATR
     # beyond EMA 22. Differs from F1 (extension), which measures from EMA 44 at 1.25 ATR.
     enable_no_chase_cap: bool = False
@@ -148,6 +154,8 @@ class BotConfig:
     use_next_expiry_after_1300: bool = True
     # NSE trading holidays, comma-separated YYYY-MM-DD (watchdog stays quiet; expiry calendar shifts)
     market_holidays: str = NSE_HOLIDAYS
+    # Calendar days of 5-min history loaded on each Sahi connect
+    warmup_days: int = 5
     # Stop after this many consecutive Sahi connect failures (0 = retry forever)
     max_connect_failures: int = 10
 
@@ -216,6 +224,12 @@ class BotConfig:
             errors.append("option_stale_exit_sec cannot be negative.")
         if self.r_trail_start_r <= 0 or self.r_trail_gap_r <= 0:
             errors.append("R-trail start and gap must be greater than 0.")
+        if self.htf_minutes <= self.timeframe_min or self.htf_minutes % max(1, self.timeframe_min):
+            errors.append("Higher timeframe must be a larger multiple of the candle timeframe.")
+        if self.htf_ema < 2 or self.htf_slope_lookback < 1:
+            errors.append("Higher-timeframe EMA must be at least 2 and its slope lookback at least 1.")
+        if not (1 <= self.warmup_days <= 60):
+            errors.append("Warm-up must be 1-60 days.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:
             errors.append("Profit jump step must be at least ₹100.")
         if self.enable_profit_jump_tsl and self.profit_lock_gap_rs < 0:

@@ -7,6 +7,9 @@ Read before trusting any number it prints:
     constant IV (--iv) or an India VIX series (--vix-csv). It captures theta/gamma by days to
     expiry, but not intraday IV moves or the real bid-ask. Treat rupee results as estimates;
     compare filters on the same model, and check sensitivity to --iv and --slippage.
+  - Time to expiry is measured in market movement, not clock hours: most of a day's movement happens
+    in market hours, so an expiry-day option keeps far more value at 09:30 than 6 hours out of 24.
+    Against real NIFTY prices (Dec 2025 to Dec 2026) this model was still optimistic for most versions.
   - --pricing legacy reproduces the old fixed-premium model (Rs 160, delta 0.5, 2.5 pts/hr theta)
     for comparison only.
   - Timing matches live: a bar is acted on at its CLOSE time (bar start + 5 min); square-off
@@ -29,7 +32,7 @@ import os
 from collections import Counter
 from dataclasses import replace
 from datetime import date, datetime, time as dtime, timedelta
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Collection, Optional
 
 from dotenv import load_dotenv
 
@@ -41,6 +44,10 @@ from strategy import Candle, EMASniperStrategy, IST
 load_dotenv()
 
 RISK_FREE = 0.065
+TRADING_DAYS_PER_YEAR = 252.0
+SESSION_SECONDS = 375 * 60  # 09:15 to 15:30
+# Share of NIFTY's daily variance between one close and the next open, measured on 16 Aug 2024 to 24 Dec 2026
+OVERNIGHT_VARIANCE_SHARE = 0.433
 
 
 def parse_timestamp_ms(val: str) -> int:
@@ -138,9 +145,25 @@ def select_expiry(dt_ist: datetime, cfg: BotConfig) -> date:
     return exp
 
 
-def years_to_expiry(dt_ist: datetime, expiry: date) -> float:
-    exp_dt = datetime.combine(expiry, dtime(15, 30), tzinfo=IST)
-    return max(0.0, (exp_dt - dt_ist).total_seconds()) / (365.0 * 24 * 3600)
+def years_to_expiry(dt_ist: datetime, expiry: date, holidays: Collection[str] = ()) -> float:
+    """
+    Trading days of movement left until expiry (15:30), in years of 252 days. A trading day is the
+    overnight move into it (OVERNIGHT_VARIANCE_SHARE) plus its session, spread evenly over the session.
+    """
+    days = 0.0
+    day = dt_ist.date()
+    if day <= expiry and _is_trading_day(day, holidays):
+        close = datetime.combine(day, dtime(15, 30), tzinfo=IST)
+        left = (close - dt_ist).total_seconds() / SESSION_SECONDS
+        days += (1.0 - OVERNIGHT_VARIANCE_SHARE) * min(1.0, max(0.0, left))
+    while day < expiry:
+        day += timedelta(days=1)
+        days += _is_trading_day(day, holidays)
+    return days / TRADING_DAYS_PER_YEAR
+
+
+def _is_trading_day(day: date, holidays: Collection[str]) -> bool:
+    return day.weekday() < 5 and day.isoformat() not in holidays
 
 
 def estimate_atm_option_price(
@@ -168,6 +191,7 @@ class OptionPricer:
         self.cfg, self.mode, self.iv, self.vix = cfg, mode, iv, vix or []
         self.base_premium, self.theta = base_premium, theta_pts_per_hr
         self._vix_idx = 0
+        self._holidays = frozenset(cfg.holiday_set())
 
     def iv_at(self, ts_ms: int) -> float:
         if not self.vix:
@@ -182,7 +206,7 @@ class OptionPricer:
             held = max(0.0, (ts_ms - entry_ts_ms) / 60_000.0)
             return estimate_atm_option_price(entry_spot, spot, option_type, self.base_premium, held, self.theta)
         dt = datetime.fromtimestamp(ts_ms / 1000, tz=IST)
-        px = bs_price(spot, strike, years_to_expiry(dt, expiry), self.iv_at(ts_ms), option_type)
+        px = bs_price(spot, strike, years_to_expiry(dt, expiry, self._holidays), self.iv_at(ts_ms), option_type)
         return max(0.05, round(px, 2))
 
 

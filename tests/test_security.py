@@ -107,6 +107,17 @@ class TestDashboardAuth(unittest.TestCase):
         self.assertIn("[401, 403, 429].includes(res.status)", html)
         self.assertIn("if (wsStopped) return;", html)
 
+    def test_frontend_settings_exist_in_config_and_text_is_never_parsed_as_html(self):
+        import re
+        from pathlib import Path
+        from config import BotConfig
+        html = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text()
+        form = html[html.index('<fieldset id="form">'):html.index("</fieldset>")]
+        ids = re.findall(r'<(?:input|select) id="(\w+)"', form)
+        self.assertGreater(len(ids), 25)
+        self.assertEqual([i for i in ids if not hasattr(BotConfig(), i)], [])
+        self.assertNotIn(".innerHTML", html)
+
     def test_bind_guard(self):
         with patch.dict(os.environ, NO_CREDS):
             check_bind_allowed("127.0.0.1")

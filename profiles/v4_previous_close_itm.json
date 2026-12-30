@@ -1,0 +1,9 @@
+{
+  "enable_htf_trend_filter": true,
+  "htf_ema": 50,
+  "htf_slope_lookback": 3,
+  "warmup_days": 30,
+  "min_body_ratio": 0.5,
+  "itm_strikes": 2,
+  "enable_prev_close_filter": true
+}

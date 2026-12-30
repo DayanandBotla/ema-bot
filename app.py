@@ -1155,7 +1155,7 @@ class BotRuntime:
         sl_level: Optional[float] = None,
     ) -> None:
         spot = signal_candle.close
-        atm_strike = self.strategy.compute_atm_strike(spot)
+        strike = self.strategy.compute_strike(spot, option_type)
 
         with self._lock:
             if self._order_in_flight or self.strategy.position is not None:
@@ -1174,13 +1174,13 @@ class BotRuntime:
                     self.log_event("WARN", f"Signal skipped ({option_type}): sizing gives 0 lots ({self.config.sizing_mode}).", now_ist)
                     return
                 qty = lots * lot_size
-                symbol = f"NIFTY_WK_{atm_strike}{option_type}"
+                symbol = f"NIFTY_WK_{strike}{option_type}"
                 self._active_contract = {"symbol": symbol, "freeze_quantity": DEFAULT_NIFTY_FREEZE_QTY, "lot_size": lot_size}
                 pos = self.strategy.open_position(
                     option_type=option_type,
                     symbol=symbol,
-                    instrument_id=999000 + atm_strike,
-                    strike=atm_strike,
+                    instrument_id=999000 + strike,
+                    strike=strike,
                     qty=qty,
                     lots=lots,
                     entry_option_price=opt_ltp,
@@ -1205,7 +1205,7 @@ class BotRuntime:
             is_live = self.config.mode == "LIVE"
 
         try:
-            contract = broker.find_atm_option(spot, option_type, now_ist)
+            contract = broker.find_option(strike, option_type, now_ist)
             quote = broker.get_quote_snapshot(contract["id"], rate_limit_retries=ENTRY_QUOTE_RETRIES)
             opt_ltp = float(quote["ltp"])
             spread_pct = quote.get("spread_pct")
@@ -1253,7 +1253,7 @@ class BotRuntime:
                 with self._lock:
                     self._pending_entry = {
                         "symbol": contract["symbol"], "contract": contract, "option_type": option_type,
-                        "strike": atm_strike, "lot_size": lot_size, "ltp": opt_ltp, "quality_score": quality_score,
+                        "strike": strike, "lot_size": lot_size, "ltp": opt_ltp, "quality_score": quality_score,
                         "sl_level": sl_level, "signal_candle": asdict(signal_candle), "sent_at": time.time(),
                         "features": self._entry_features,
                     }
@@ -1311,7 +1311,7 @@ class BotRuntime:
                     option_type=option_type,
                     symbol=contract["symbol"],
                     instrument_id=contract["id"],
-                    strike=atm_strike,
+                    strike=strike,
                     qty=qty,
                     lots=lots,
                     entry_option_price=fill_price,

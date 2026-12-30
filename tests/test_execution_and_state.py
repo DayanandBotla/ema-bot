@@ -74,7 +74,7 @@ class TestExecutionAndState(unittest.TestCase):
             rt.config = BotConfig(mode="LIVE", feed_source="SAHI", sahi_key_id="pk", sahi_secret="sk")
             rt.strategy = EMASniperStrategy(rt.config)
             broker = MagicMock()
-            broker.find_atm_option.return_value = {
+            broker.find_option.return_value = {
                 "id": 777, "symbol": "NIFTY_25950CE", "strike": 25950,
                 "lot_size": 65, "tick_size": 0.05, "freeze_quantity": 1800,
             }
@@ -105,7 +105,7 @@ class TestExecutionAndState(unittest.TestCase):
             )
             rt.strategy = EMASniperStrategy(rt.config)
             broker = MagicMock()
-            broker.find_atm_option.return_value = {
+            broker.find_option.return_value = {
                 "id": 888, "symbol": "NIFTY_25950CE", "strike": 25950,
                 "lot_size": 65, "tick_size": 0.05, "freeze_quantity": 1800,
             }

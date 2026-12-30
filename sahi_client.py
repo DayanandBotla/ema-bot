@@ -133,12 +133,11 @@ class SahiBrokerAdapter:
                 return int(row["id"])
         raise RuntimeError("Could not locate 'Nifty 50' index in Sahi scrip master.")
 
-    def find_atm_option(self, spot: float, option_type: str, now_ist: datetime) -> dict:
+    def find_option(self, strike: int, option_type: str, now_ist: datetime) -> dict:
         """
-        Finds the nearest weekly NIFTY ATM CE/PE contract from Sahi's daily scrip master.
+        Finds the nearest weekly NIFTY CE/PE contract at this strike from Sahi's daily scrip master.
         Returns dict with: id, symbol, strike, expiry_date, lot_size, tick_size, freeze_quantity.
         """
-        atm_strike = int(round(spot / 50.0) * 50)
         today = now_ist.date()
         candidates: list[tuple[datetime, dict]] = []
 
@@ -150,7 +149,7 @@ class SahiBrokerAdapter:
                 and row.get("strike_price")
             ):
                 try:
-                    if int(round(float(row["strike_price"]))) != atm_strike:
+                    if int(round(float(row["strike_price"]))) != strike:
                         continue
                     exp_dt = datetime.strptime(row["expiry_date"], "%d-%m-%Y").date()
                 except (ValueError, TypeError):
@@ -166,14 +165,14 @@ class SahiBrokerAdapter:
                 candidates.append((datetime.combine(exp_dt, datetime.min.time()), row))
 
         if not candidates:
-            raise RuntimeError(f"No NIFTY {atm_strike} {option_type} contract found in Sahi scrip master.")
+            raise RuntimeError(f"No NIFTY {strike} {option_type} contract found in Sahi scrip master.")
 
         candidates.sort(key=lambda item: item[0])
         chosen = candidates[0][1]
         return {
             "id": int(chosen["id"]),
             "symbol": chosen["symbol"],
-            "strike": atm_strike,
+            "strike": strike,
             "expiry_date": chosen["expiry_date"],
             "lot_size": int(chosen.get("lot_size") or self.config.default_lot_size),
             "tick_size": float(chosen.get("tick_size") or 0.05),

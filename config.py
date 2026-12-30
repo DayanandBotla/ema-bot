@@ -26,6 +26,8 @@ class BotConfig:
     sizing_mode: Literal["FIXED_LOTS", "CAPITAL_BASED", "RISK_BASED"] = "FIXED_LOTS"
     lots: int = 1
     capital_rs: float = 50000.0
+    # Buy the option this many strikes (50 points each) in the money; 0 = at the money. The premium per lot rises with it.
+    itm_strikes: int = 0
     default_lot_size: int = 65  # Updated dynamically from Sahi scrip master
     # RISK_BASED: lots = floor(risk_per_trade_rs / (SL distance pts x assumed_option_delta x lot size));
     # the trade is skipped when that is below 1 lot.
@@ -92,6 +94,8 @@ class BotConfig:
     htf_minutes: int = 15
     htf_ema: int = 20
     htf_slope_lookback: int = 2
+    # Previous close: CE only above the last close of the previous session, PE only below it.
+    enable_prev_close_filter: bool = False
     # No-chase cap: skip any entry (crossover or follow-up) whose close is more than max_chase_atr x ATR
     # beyond EMA 22. Differs from F1 (extension), which measures from EMA 44 at 1.25 ATR.
     enable_no_chase_cap: bool = False
@@ -228,6 +232,8 @@ class BotConfig:
             errors.append("Higher timeframe must be a larger multiple of the candle timeframe.")
         if self.htf_ema < 2 or self.htf_slope_lookback < 1:
             errors.append("Higher-timeframe EMA must be at least 2 and its slope lookback at least 1.")
+        if not (0 <= self.itm_strikes <= 5):
+            errors.append("In-the-money strikes must be 0-5.")
         if not (1 <= self.warmup_days <= 60):
             errors.append("Warm-up must be 1-60 days.")
         if self.enable_profit_jump_tsl and self.profit_jump_step_rs < 100:

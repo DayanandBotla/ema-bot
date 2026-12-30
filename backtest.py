@@ -384,11 +384,11 @@ def run_backtest(
                         skipped[why.split("(")[0].strip()] += 1
                         outcome_label = f"SKIPPED: {why}"
                     else:
-                        atm = strat.compute_atm_strike(candle.close)
+                        strike = strat.compute_strike(candle.close, decision.direction)
                         expiry = select_expiry(close_dt, config)
                         trade_meta = {"entry_ts": close_ts, "expiry": expiry, "entry_rule": decision.entry_rule,
                                       "dte": (expiry - close_dt.date()).days, "features": decision.features}
-                        model_px = pricer.price(option_type=decision.direction, strike=atm, expiry=expiry,
+                        model_px = pricer.price(option_type=decision.direction, strike=strike, expiry=expiry,
                                                 entry_spot=candle.close, entry_ts_ms=close_ts,
                                                 spot=candle.close, ts_ms=close_ts)
                         entry_px = model_px + slippage_pts
@@ -398,8 +398,8 @@ def run_backtest(
                             outcome_label = "SKIPPED: sizing gives 0 lots"
                         else:
                             strat.open_position(
-                                option_type=decision.direction, symbol=f"NIFTY_{atm}{decision.direction}",
-                                instrument_id=atm, strike=atm, qty=lots * lot_size, lots=lots,
+                                option_type=decision.direction, symbol=f"NIFTY_{strike}{decision.direction}",
+                                instrument_id=strike, strike=strike, qty=lots * lot_size, lots=lots,
                                 entry_option_price=entry_px, signal_candle=candle,
                                 quality_score=decision.quality_score, now_ist=close_dt,
                                 sl_level=decision.sl_level,

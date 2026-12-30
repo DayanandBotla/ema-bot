@@ -107,7 +107,7 @@ class TestUnknownBuy(Base):
     def setUp(self):
         super().setUp()
         self.rt.strategy.position = None
-        self.broker.find_atm_option.return_value = CONTRACT
+        self.broker.find_option.return_value = CONTRACT
         self.broker.get_quote_snapshot.return_value = {"ltp": 155.0, "spread_pct": 0.3, "bid": 154.9, "ask": 155.1}
         self.broker.place_market_order.return_value = UNKNOWN_BUY
         self.broker.get_net_avg_price.return_value = 156.0

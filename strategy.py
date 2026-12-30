@@ -482,6 +482,11 @@ class EMASniperStrategy:
     def compute_atm_strike(self, spot: float) -> int:
         return int(round(spot / 50.0) * 50)
 
+    def compute_strike(self, spot: float, option_type: str) -> int:
+        """ATM strike moved itm_strikes x 50 points into the money."""
+        shift = 50 * self.config.itm_strikes
+        return self.compute_atm_strike(spot) + (-shift if option_type == "CE" else shift)
+
     def planned_sl_pts(self, option_type: str, signal_candle: Candle, sl_level: Optional[float] = None) -> float:
         """Spot distance from the signal close to the SL level (default: signal candle low/high -/+ buffer)."""
         if sl_level is not None:
@@ -819,6 +824,13 @@ class EMASniperStrategy:
         add("no_chase", "No-chase cap (close vs EMA22, ATR)", cfg.enable_no_chase_cap,
             chase is not None and chase > cfg.max_chase_atr,
             f"close-EMA22 = {chase:+.2f} ATR (max {cfg.max_chase_atr:.2f})" if chase is not None else "ATR unavailable")
+
+        # Previous session's last close. Without an earlier session in memory the filter blocks.
+        today = _ist_day(candle.timestamp_ms)
+        prev = next((c.close for c in reversed(self.candles) if _ist_day(c.timestamp_ms) != today), None)
+        add("prev_close", "Beyond previous close", cfg.enable_prev_close_filter,
+            prev is None or sign * (candle.close - prev) <= 0,
+            f"close {candle.close:.2f}, previous close {prev:.2f}" if prev is not None else "no previous session")
 
         # Higher-timeframe trend. Without enough history the filter blocks: the trend is unknown.
         htf = self._htf_trend()

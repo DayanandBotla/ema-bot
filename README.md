@@ -43,6 +43,17 @@ Intraday NIFTY50 ATM options auto-trading bot built for **Sahi Broker APIs** (`s
 
   The modelled row uses the option-pricing fix in PR 5. Without that fix `backtest.py` prints profits that are too high.
 
+## Test A + previous close (`profiles/v4_previous_close_itm.json`)
+- Test A with three changes: candle body at least 50% (`min_body_ratio`), option 2 strikes in the money (`itm_strikes`), and CE only above / PE only below the previous session's last close (`enable_prev_close_filter`).
+- Install it the same way as Test A. Both new settings are off by default, and the previous-close verdict is logged on every crossover either way.
+- Two strikes in the money costs about 47% more premium per lot than ATM, so part of the higher profit is a larger stake.
+- Backtest, 1 lot after costs, not proven (the rules were chosen on this same history):
+
+  | | Trades | Profit factor | Net Rs | Net Rs without the best 5 trades |
+  | --- | --- | --- | --- | --- |
+  | Real option prices, 15 Dec 2025 to 14 Dec 2026 | 18 | 4.10 | 50,855 | 2,530 |
+  | Modelled prices, 16 Aug 2024 to 24 Dec 2026 | 28 | 3.60 | 64,052 | 16,139 |
+
 ## Settings, alerts and heartbeat
 - The dashboard shows what the bot is doing, today's P&L, the open trade and the chart. Settings and the activity log are folded away at the bottom. Settings can be changed only while the bot is stopped, and Start sends only the ones you changed.
 - Dashboard settings are saved to `bot_state_settings.json` when you press Start and survive restarts. Mode, feed and credentials are never saved there. Delete the file to return to the defaults.

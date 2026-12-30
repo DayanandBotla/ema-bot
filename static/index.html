@@ -314,6 +314,7 @@
       "Anti-FOMO Range/ATR": "spike candle",
       "Trend Regime ADX": "trend too weak",
       "15m Trend": "against the 15-minute trend",
+      "Beyond previous close": "wrong side of yesterday's close",
     };
 
     function exitWords(reason) {
@@ -403,6 +404,8 @@
       $("rules").textContent =
         "Buys a CE when EMA 22 crosses above EMA 44 on a 5-minute close, and a PE when it crosses below. " +
         (c.enable_htf_trend_filter ? `Only trades in the direction of the ${c.htf_minutes}-minute EMA ${c.htf_ema}. ` : "") +
+        (c.enable_prev_close_filter ? "Buys a CE only above yesterday's close, and a PE only below it. " : "") +
+        (c.itm_strikes ? `Picks the option ${c.itm_strikes} strike${c.itm_strikes > 1 ? "s" : ""} in the money. ` : "") +
         `Enters between ${c.entry_start_ist} and ${c.entry_end_ist}, and closes everything by ${c.square_off_ist}.`;
     }
 
